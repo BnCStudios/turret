@@ -29,6 +29,7 @@ const types = @import("types.zig");
 const Type = types.Type;
 const Signature = types.Signature;
 const builtins = @import("builtins.zig");
+const Blobs = @import("blobs.zig").Blobs;
 
 /// Upper bound of what `discover` writes, give or take one line.
 pub const DISCOVER_LIMIT = 6000;
@@ -71,7 +72,10 @@ pub const Call = struct {
     arena: Allocator,
     secrets: *const Secrets,
     host: ?Context = null,
+    blobs: ?*Blobs = null,
     message: []const u8 = "",
+    /// The error that `message` describes.
+    raised: anyerror = error.ToolFailed,
 
     /// The state the host supplied. A wrong type is a bug in the host.
     pub fn context(call: *Call, comptime T: type) *T {
@@ -88,8 +92,28 @@ pub const Call = struct {
     /// `return call.fail("no branch `{s}`", .{name})` raises an error that
     /// the script can read and catch.
     pub fn fail(call: *Call, comptime fmt: []const u8, args: anytype) error{ToolFailed} {
+        return call.raise(error.ToolFailed, fmt, args);
+    }
+
+    /// Like `fail`, but the name of `err` is the `code` that the script sees,
+    /// so that it can tell one failure from another.
+    pub fn raise(call: *Call, err: anytype, comptime fmt: []const u8, args: anytype) @TypeOf(err) {
         call.message = std.fmt.allocPrint(call.arena, fmt, args) catch "out of memory";
-        return error.ToolFailed;
+        call.raised = err;
+        return err;
+    }
+
+    /// Keeps bytes that a script cannot hold, such as a picture, and returns
+    /// their name for the result of the tool. If the script returns the name,
+    /// the bytes go to its caller, as `Report.attachments`.
+    pub fn attach(call: *Call, media_type: []const u8, bytes: []const u8) error{ ToolFailed, OutOfMemory }![]const u8 {
+        const blobs = call.blobs orelse return call.fail("this host does not keep binary results", .{});
+        if (call.secrets.occursIn(bytes)) return call.fail("the binary result contains a secret", .{});
+        const name = blobs.put(media_type, bytes) catch |err| switch (err) {
+            error.BlobTooLarge => return call.fail("the binary result has {d} bytes, and the limit is {d}", .{ bytes.len, blobs.max_bytes }),
+            error.OutOfMemory => |oom| return oom,
+        };
+        return call.arena.dupe(u8, &name);
     }
 };
 
@@ -146,13 +170,15 @@ pub const Secrets = struct {
         s.gpa.free(bytes);
     }
 
+    fn occursIn(s: *const Secrets, text: []const u8) bool {
+        for (s.entries.values()) |bytes| if (std.mem.find(u8, text, bytes) != null) return true;
+        return false;
+    }
+
     /// Replaces every run of bytes that belongs to a secret, then repairs
     /// invalid UTF-8.
     pub fn cleanText(s: *const Secrets, arena: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        const found = for (s.entries.values()) |bytes| {
-            if (std.mem.find(u8, text, bytes) != null) break true;
-        } else false;
-        const safe = if (found) try s.redact(arena, text) else text;
+        const safe = if (s.occursIn(text)) try s.redact(arena, text) else text;
         if (std.unicode.utf8ValidateSlice(safe)) return safe;
         return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(safe)});
     }
@@ -262,7 +288,7 @@ pub const Registry = struct {
     }
 
     fn failure(_: Registry, name: []const u8, call: *Call, err: anyerror) error{OutOfMemory}!Reply {
-        const message = if (err == error.ToolFailed and call.message.len != 0)
+        const message = if (err == call.raised and call.message.len != 0)
             try std.fmt.allocPrint(call.arena, "`{s}`: {s}", .{ name, call.message })
         else
             try std.fmt.allocPrint(call.arena, "`{s}` failed: {s}", .{ name, @errorName(err) });
@@ -717,6 +743,7 @@ const Example = struct {
         .fetch = "Download a file, which takes a while",
         .broken = "Fail in several ways",
         .open_key = "Get the handle of a key",
+        .raise = "Fail with a code of its own",
     };
     const Level = enum { low, high };
     const Point = struct { x: i8, y: f32 = 0.5 };
@@ -768,6 +795,11 @@ const Example = struct {
 
     pub fn open_key(_: *Call) SecretHandle {
         return .fromName("key");
+    }
+
+    pub fn raise(call: *Call, args: struct { other: bool }) error{ Stale, Gone }!void {
+        const stale = call.raise(error.Stale, "revision {d} is over", .{3});
+        return if (args.other) error.Gone else stale;
     }
 
     pub fn helper(x: u32) u32 {
@@ -822,7 +854,7 @@ const TestHost = struct {
 };
 
 test "signatures" {
-    try testing.expectEqual(8, example.signatures.len);
+    try testing.expectEqual(9, example.signatures.len);
     const made_at_runtime: Registry = .init(.{ .notes = Notes });
     try testing.expectEqual(2, made_at_runtime.signatures.len);
     try testing.expectFmt(
@@ -830,7 +862,7 @@ test "signatures" {
     , "{f}", .{example.signatures[0]});
     try testing.expectFmt("example.count() -> int", "{f}", .{example.signatures[1]});
     try testing.expectFmt("example.fetch({ ready: bool }) -> string", "{f}", .{example.signatures[3]});
-    try testing.expectFmt("notes.add({ text: string }) -> null", "{f}", .{example.signatures[6]});
+    try testing.expectFmt("notes.add({ text: string }) -> null", "{f}", .{example.signatures[7]});
     try testing.expectEqual(255, example.signatures[0].params[1].type.int.max);
 }
 
@@ -872,6 +904,8 @@ test "outcomes and errors" {
         .{ "example.broken", "{\"how\":\"large\"}", "NumberTooLarge: `example.broken` failed: NumberTooLarge" },
         .{ "example.broken", "{\"how\":\"infinite\"}", "NumberNotFinite: `example.broken` failed: NumberNotFinite" },
         .{ "example.broken", "{\"how\":\"empty_key\"}", "EmptyWaitKey: `example.broken` failed: EmptyWaitKey" },
+        .{ "example.raise", "{\"other\":false}", "Stale: `example.raise`: revision 3 is over" },
+        .{ "example.raise", "{\"other\":true}", "Gone: `example.raise` failed: Gone" },
     };
     inline for (cases) |case| try testing.expectEqualStrings(case[2], try host.json(case[0], case[1]));
 }
@@ -913,12 +947,12 @@ test "discover" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const cases = .{
-        .{ " ", "example: echo, count, leak, fetch, broken, open_key\nnotes: add, find_all\nQuery a namespace, `ns.tool`, or words to see signatures." },
+        .{ " ", "example: echo, count, leak, fetch, broken, open_key, raise\nnotes: add, find_all\nQuery a namespace, `ns.tool`, or words to see signatures." },
         .{ "notes.add", "notes.add({ text: string }) -> null  // Write a note\n" },
         .{ "Example.Count, notes", "example.count() -> int  // Count things in the host\nnotes.add({ text: string }) -> null  // Write a note\nnotes.find_all({ word: string }) -> [string]  // Search notes for a word\n" },
         .{ "how to download files", "example.fetch({ ready: bool }) -> string  // Download a file, which takes a while\n" },
         .{ "searching", "notes.find_all({ word: string }) -> [string]  // Search notes for a word\n" },
-        .{ "cuont", "No tool matches `cuont`. Did you mean `count`? Available:\nexample: echo, count, leak, fetch, broken, open_key\nnotes: add, find_all\nQuery a namespace, `ns.tool`, or words to see signatures." },
+        .{ "cuont", "No tool matches `cuont`. Did you mean `count`? Available:\nexample: echo, count, leak, fetch, broken, open_key, raise\nnotes: add, find_all\nQuery a namespace, `ns.tool`, or words to see signatures." },
     };
     inline for (cases) |case| {
         out.clearRetainingCapacity();

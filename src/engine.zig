@@ -8,6 +8,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const blobs_module = @import("blobs.zig");
+const Blob = blobs_module.Blob;
+const Blobs = blobs_module.Blobs;
 const bytecode = @import("bytecode.zig");
 const compiler = @import("compiler.zig");
 const data_module = @import("data.zig");
@@ -29,6 +32,8 @@ pub const Report = struct {
     /// Lines logged since the script started or was resumed.
     logs: []const []const u8 = &.{},
     gas_used: u64 = 0,
+    /// The blobs whose names are values in the result, each of them once.
+    attachments: []const Blob = &.{},
 
     pub const Outcome = union(enum) {
         /// The result as JSON.
@@ -54,6 +59,8 @@ pub const Answer = union(enum) {
     value: Data,
     /// The work failed. The script sees an error it can catch.
     failed: []const u8,
+    /// Like `failed`, with a code other than `ToolFailed`.
+    raised: registry_module.Reply.Failure,
 };
 
 pub const Engine = struct {
@@ -62,6 +69,8 @@ pub const Engine = struct {
     secrets: *const Secrets = &Secrets.none,
     /// State of the host, for `Call.context`.
     context: ?registry_module.Context = null,
+    /// Keeps the binary results of tools, for `Call.attach`.
+    blobs: ?*Blobs = null,
     /// No script gets more than this, whatever it asks for.
     max_limits: Limits = .{ .gas = 100_000_000, .memory = 16 << 20 },
     /// Longest result, in bytes of JSON, and longest log.
@@ -102,12 +111,14 @@ pub const Engine = struct {
     ///
     /// Running a snapshot twice repeats its side effects. A host that wants
     /// each to run once must discard it between `open` and `Session.run`.
-    pub fn open(e: *const Engine, arena: Allocator, bytes: []const u8, wait_key: []const u8, answer: Answer) error{OutOfMemory}!Opened {
+    ///
+    /// Without an answer, the session needs one from `Session.provide` before
+    /// it can run. This lets a host check a snapshot before it does the work
+    /// that the script waits for.
+    pub fn open(e: *const Engine, arena: Allocator, bytes: []const u8, wait_key: []const u8, answer: ?Answer) error{OutOfMemory}!Opened {
         var why: Writer.Allocating = .init(arena);
         const session = e.openChecked(arena, bytes, wait_key, answer, &why.writer) catch |err| return .{ .rejected = switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            error.TypeMismatch => why.written(),
-            error.NumberNotFinite, error.NestingTooDeep => "the value is nested too deeply, or has a number that is not finite",
+            error.OutOfMemory, error.WriteFailed, error.TypeMismatch, error.NumberNotFinite, error.NestingTooDeep => |refused| try refusal(refused, &why),
             error.WrongWaitKey => "this script waits for something else; pass the wait key that came with the snapshot",
             error.ProgramMismatch => "the tools of this host changed since the script was suspended; run the script again",
             error.UnsupportedVersion => "the snapshot is from another version of this engine; run the script again",
@@ -117,9 +128,18 @@ pub const Engine = struct {
         return .{ .session = session };
     }
 
-    const OpenError = snapshot.Error || types.CheckError || Secrets.CleanError;
+    const AnswerError = types.CheckError || Secrets.CleanError;
+    const OpenError = snapshot.Error || AnswerError;
 
-    fn openChecked(e: *const Engine, arena: Allocator, bytes: []const u8, wait_key: []const u8, answer: Answer, why: *Writer) OpenError!Session {
+    fn refusal(err: AnswerError, why: *Writer.Allocating) error{OutOfMemory}![]const u8 {
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+            error.TypeMismatch => why.written(),
+            error.NumberNotFinite, error.NestingTooDeep => "the value is nested too deeply, or has a number that is not finite",
+        };
+    }
+
+    fn openChecked(e: *const Engine, arena: Allocator, bytes: []const u8, wait_key: []const u8, answer: ?Answer, why: *Writer) OpenError!Session {
         const opened = try snapshot.open(bytes, e.key);
         const module = try arena.create(bytecode.Module);
         module.* = switch (try compiler.compile(arena, opened.source, e.registry.signatures)) {
@@ -130,16 +150,25 @@ pub const Engine = struct {
         errdefer vm.deinit();
         const pending = vm.pending orelse return error.InvalidSnapshot;
         const signature = e.registry.signatures[module.capabilities[pending].index];
+        const accepted = if (answer) |given| try e.accept(arena, signature, given, why) else null;
+        const logged = (try vm.logs(arena)).len;
+        return .{ .engine = e, .source = opened.source, .vm = vm, .answer = accepted, .waits_for = signature, .logged = logged };
+    }
+
+    fn accept(e: *const Engine, arena: Allocator, signature: types.Signature, answer: Answer, why: *Writer) AnswerError!Answer {
         const clean: Answer = switch (answer) {
             .value => |value| .{ .value = try e.secrets.clean(arena, value) },
             .failed => |message| .{ .failed = try e.secrets.cleanText(arena, message) },
+            .raised => |failure| .{ .raised = .{
+                .code = try e.secrets.cleanText(arena, failure.code),
+                .message = try e.secrets.cleanText(arena, failure.message),
+            } },
         };
         if (clean == .value) types.check(signature.returns, clean.value, "value", why) catch |err| {
             try why.print("; the script waits for the result of {f}", .{signature});
             return err;
         };
-        const logged = (try vm.logs(arena)).len;
-        return .{ .engine = e, .source = opened.source, .vm = vm, .answer = clean, .logged = logged };
+        return clean;
     }
 
     /// `open` and `run` in one step.
@@ -161,6 +190,8 @@ pub const Session = struct {
     source: []const u8,
     vm: Vm,
     answer: ?Answer = null,
+    /// The tool whose answer a session from `Engine.open` needs.
+    waits_for: ?types.Signature = null,
     /// Lines that were reported before the script was suspended.
     logged: usize = 0,
 
@@ -168,10 +199,21 @@ pub const Session = struct {
         s.vm.deinit();
     }
 
+    /// Sets the answer for the tool the script waits for. Returns why it
+    /// cannot be that, or null if it can. The answer must stay valid until the
+    /// script has run.
+    pub fn provide(s: *Session, arena: Allocator, answer: Answer) error{OutOfMemory}!?[]const u8 {
+        const signature = s.waits_for orelse return "the script waits for nothing";
+        var why: Writer.Allocating = .init(arena);
+        s.answer = s.engine.accept(arena, signature, answer, &why.writer) catch |err| return try Engine.refusal(err, &why);
+        return null;
+    }
+
     /// Call this once.
     pub fn run(s: *Session, arena: Allocator) error{OutOfMemory}!Report {
         const gas = s.vm.gas;
-        const outcome = s.drive(arena) catch |err| switch (err) {
+        var attachments: std.ArrayList(Blob) = .empty;
+        const outcome = s.drive(arena, &attachments) catch |err| switch (err) {
             error.HostOutOfMemory => return error.OutOfMemory,
             else => Report.Outcome{ .failed = try render(arena, s.source, .{
                 .code = s.vm.failure.code,
@@ -184,16 +226,18 @@ pub const Session = struct {
             .outcome = outcome,
             .logs = try fitting(arena, (try s.vm.logs(arena))[s.logged..], s.engine.max_result),
             .gas_used = gas - s.vm.gas,
+            .attachments = attachments.items,
         };
     }
 
     /// `OutOfMemory` means the memory of the script, not of the host.
     const DriveError = vm_module.Error || error{HostOutOfMemory};
 
-    fn drive(s: *Session, arena: Allocator) DriveError!Report.Outcome {
+    fn drive(s: *Session, arena: Allocator, attachments: *std.ArrayList(Blob)) DriveError!Report.Outcome {
         if (s.answer) |answer| switch (answer) {
             .value => |value| try s.vm.reply(value),
             .failed => |message| try s.vm.replyError("ToolFailed", message),
+            .raised => |failure| try s.vm.replyError(failure.code, failure.message),
         };
         // Lives for one step: arguments, what the tool allocates, its result.
         var step: std.heap.ArenaAllocator = .init(s.engine.gpa);
@@ -201,7 +245,7 @@ pub const Session = struct {
         while (true) {
             _ = step.reset(.{ .retain_with_limit = 64 * 1024 });
             const call = switch (try s.vm.run(step.allocator())) {
-                .done => |result| return s.finish(arena, result) catch error.HostOutOfMemory,
+                .done => |result| return s.finish(arena, result, attachments) catch error.HostOutOfMemory,
                 .call => |call| call,
             };
             const reply = s.invoke(step.allocator(), call) catch return error.HostOutOfMemory;
@@ -224,7 +268,7 @@ pub const Session = struct {
                 return .{ .failed = .{ .code = "TypeError", .message = problem.written() } };
             },
         };
-        var context: registry_module.Call = .{ .arena = arena, .secrets = e.secrets, .host = e.context };
+        var context: registry_module.Call = .{ .arena = arena, .secrets = e.secrets, .host = e.context, .blobs = e.blobs };
         return e.registry.invoke(call.capability, &context, call.args);
     }
 
@@ -238,7 +282,7 @@ pub const Session = struct {
         } };
     }
 
-    fn finish(s: *Session, arena: Allocator, result: Data) error{OutOfMemory}!Report.Outcome {
+    fn finish(s: *Session, arena: Allocator, result: Data, attachments: *std.ArrayList(Blob)) error{OutOfMemory}!Report.Outcome {
         const max = s.engine.max_result;
         const buffer = try s.engine.gpa.alloc(u8, max);
         defer s.engine.gpa.free(buffer);
@@ -249,6 +293,7 @@ pub const Session = struct {
             error.SecretEscape => "SecretEscape: a secret handle cannot be returned",
             error.NestingTooDeep => "NestingTooDeep: the result is nested too deeply",
         } };
+        if (s.engine.blobs) |blobs| try blobs.collect(arena, result, attachments);
         return .{ .done = try arena.dupe(u8, writer.buffered()) };
     }
 };
@@ -287,6 +332,7 @@ const Jobs = struct {
         .wait = "Wait for a job",
         .refuse = "Always fail",
         .key = "Get a secret handle",
+        .draw = "Draw a picture",
     };
     pub fn add(_: *registry_module.Call, args: struct { a: i64, b: i64 = 1 }) !i64 {
         return std.math.add(i64, args.a, args.b);
@@ -300,6 +346,9 @@ const Jobs = struct {
     pub fn key(_: *registry_module.Call) data_module.SecretHandle {
         return .fromName("key");
     }
+    pub fn draw(call: *registry_module.Call, args: struct { bytes: []const u8 }) !struct { image: []const u8 } {
+        return .{ .image = try call.attach("image/png", args.bytes) };
+    }
 };
 
 const Fixture = struct {
@@ -308,11 +357,20 @@ const Fixture = struct {
 
     fn expect(f: *Fixture, source: []const u8, expected: []const u8) !void {
         const report = try f.engine.exec(f.arena.allocator(), source, .{});
-        try testing.expectEqualStrings(expected, switch (report.outcome) {
+        try testing.expectEqualStrings(expected, textOf(report));
+    }
+
+    fn expectPart(f: *Fixture, source: []const u8, part: []const u8) !void {
+        const report = try f.engine.exec(f.arena.allocator(), source, .{});
+        try testing.expect(std.mem.find(u8, textOf(report), part) != null);
+    }
+
+    fn textOf(report: Report) []const u8 {
+        return switch (report.outcome) {
             .done => |json| json,
             .failed => |text| text,
             .suspended => |suspended| suspended.wait_key,
-        });
+        };
     }
 };
 
@@ -370,6 +428,61 @@ test "suspend and resume" {
     f.engine.key = &@as([32]u8, @splat(7));
     const unsigned = try f.engine.open(a, suspended.snapshot, "j1", good);
     try testing.expect(unsigned == .rejected);
+}
+
+test "an answer that comes after the snapshot was checked" {
+    var f: Fixture = .{};
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const suspended = (try f.engine.exec(a, "try { jobs.wait({ id: \"j1\" }) } catch e { return [e.code, e.message] }\n\"on\"", .{})).outcome.suspended;
+    try testing.expect(try f.engine.open(a, suspended.snapshot, "j2", null) == .rejected);
+
+    const cases = .{
+        .{ Answer{ .value = try data_module.parseJson(a, "{\"ok\":true}") }, "\"on\"" },
+        .{ Answer{ .raised = .{ .code = "Timeout", .message = "too slow" } }, "[\"Timeout\",\"too slow\"]" },
+    };
+    inline for (cases) |case| {
+        var opened = try f.engine.open(a, suspended.snapshot, "j1", null);
+        defer opened.session.deinit();
+        const why = try opened.session.provide(a, .{ .value = .null }) orelse "accepted";
+        try testing.expect(std.mem.startsWith(u8, why, "`value` must be { ok: bool }"));
+        try testing.expectEqual(null, try opened.session.provide(a, case[0]));
+        try testing.expectEqualStrings(case[1], Fixture.textOf(try opened.session.run(a)));
+    }
+
+    var unanswered = try f.engine.open(a, suspended.snapshot, "j1", null);
+    defer unanswered.session.deinit();
+    const report = try unanswered.session.run(a);
+    try testing.expect(std.mem.startsWith(u8, Fixture.textOf(report), "InvalidState"));
+}
+
+test "binary results reach the caller only if the script returns them" {
+    var f: Fixture = .{};
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    try f.expectPart("jobs.draw({ bytes: \"a\" })", "does not keep binary results");
+
+    var secrets: Secrets = .init(testing.allocator);
+    defer secrets.deinit();
+    _ = try secrets.put("key", "hunter2hunter2");
+    var blobs: Blobs = .{ .gpa = testing.allocator, .max_bytes = 20 };
+    defer blobs.deinit();
+    f.engine.blobs = &blobs;
+    f.engine.secrets = &secrets;
+    const report = try f.engine.exec(a, "jobs.draw({ bytes: \"unused\" })\nlet b = jobs.draw({ bytes: \"b\" })\n[b, { again: b.image }]", .{});
+    try testing.expectEqual(1, report.attachments.len);
+    try testing.expectEqualStrings("b", report.attachments[0].bytes);
+    try testing.expectEqualStrings("image/png", report.attachments[0].media_type);
+    try testing.expect(std.mem.find(u8, report.outcome.done, &report.attachments[0].name) != null);
+
+    try f.expectPart("jobs.draw({ bytes: repeat(\"x\", 21) })", "has 21 bytes, and the limit is 20");
+    try f.expectPart("jobs.draw({ bytes: \"hunter2\" + \"hunter2\" })", "contains a secret");
+
+    // The picture is still there after a wait.
+    const waiting = (try f.engine.exec(a, "let p = jobs.draw({ bytes: \"later\" })\njobs.wait({ id: \"j\" })\np.image", .{})).outcome.suspended;
+    const resumed = try f.engine.@"resume"(a, waiting.snapshot, "j", .{ .value = try data_module.parseJson(a, "{\"ok\":true}") });
+    try testing.expectEqual(1, resumed.attachments.len);
+    try testing.expectEqualStrings("later", resumed.attachments[0].bytes);
 }
 
 test "a handle cannot be returned" {
