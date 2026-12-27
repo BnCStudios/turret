@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Reader = Io.Reader;
 const Writer = Io.Writer;
+const Blob = @import("blobs.zig").Blob;
 const data_module = @import("data.zig");
 const Data = data_module.Data;
 const engine_module = @import("engine.zig");
@@ -48,7 +49,7 @@ pub const LANGUAGE =
 ;
 
 const EXEC_DESCRIPTION = "Run a script that calls tools, and get its result as JSON. Look the tools up with discover first. " ++
-    LANGUAGE ++ "\nExample:\n" ++ EXAMPLE;
+    LANGUAGE ++ "\nExample:\n";
 
 const EXAMPLE =
     \\let bad = ci.runs({ branch: "main" }).filter(r => r.status == "failed")
@@ -88,6 +89,22 @@ pub const Server = struct {
     store: Store,
     name: []const u8,
     version: []const u8,
+    /// What the server tells a client about itself.
+    instructions: []const u8 = INSTRUCTIONS,
+    /// A script for the description of `exec`. One that calls the tools of
+    /// this host teaches more than the default.
+    example: []const u8 = EXAMPLE,
+    /// Set if the host itself finds out how a wait ends. Otherwise the client
+    /// passes the result to `resume`.
+    waiter: ?Waiter = null,
+
+    pub const Waiter = struct {
+        context: *anyopaque,
+        /// Returns the answer for a tool that returned `wait_key`, or null if
+        /// there is none yet. It may block for a while. Keep an answer after
+        /// returning it: the client may ask for the same key again.
+        poll: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8, wait_key: []const u8) error{OutOfMemory}!?engine_module.Answer,
+    };
 
     /// Answers one message, or returns null if it needs no answer. The answer
     /// is one line without its end, allocated from `arena`.
@@ -142,7 +159,7 @@ pub const Server = struct {
             },
             .@"tools/list" => {
                 try begin(out, id);
-                try listTools(out);
+                try s.listTools(out);
             },
             .@"tools/call" => {
                 const name = params.get("name") orelse .null;
@@ -180,7 +197,7 @@ pub const Server = struct {
         try out.writeAll(",\"version\":");
         try data_module.writeString(s.version, out);
         try out.writeAll("},\"instructions\":");
-        try data_module.writeString(INSTRUCTIONS, out);
+        try data_module.writeString(s.instructions, out);
         try out.writeByte('}');
     }
 
@@ -190,7 +207,7 @@ pub const Server = struct {
         const args = try registry_module.read(DiscoverArgs, arena, data, problem);
         var text: Writer.Allocating = .init(arena);
         try s.engine.registry.discover(args.query, &text.writer);
-        try finish(out, &.{text.written()}, false, null);
+        try finish(out, &.{text.written()}, &.{}, false, null);
     }
 
     fn exec(s: *Server, arena: Allocator, data: Data, problem: *Writer, out: *Writer) CallError!void {
@@ -208,12 +225,22 @@ pub const Server = struct {
         const unknown = "no script is suspended under this snapshot; it was resumed already, has expired, or the handle is mistyped";
         const id = Store.parseId(args.snapshot) orelse return fail(out, unknown);
         const bytes = try s.store.load(arena, id) orelse return fail(out, unknown);
-        const answer: engine_module.Answer = if (args.@"error") |reason| .{ .failed = reason } else .{ .value = args.value };
+        if (s.waiter != null and (args.@"error" != null or args.value != .null)) {
+            return fail(out, "this server finds out the result itself; pass only `snapshot` and `wait_key`");
+        }
+        const answer: ?engine_module.Answer = if (s.waiter != null) null else if (args.@"error") |reason| .{ .failed = reason } else .{ .value = args.value };
         var opened = try s.engine.open(arena, bytes, args.wait_key, answer);
         switch (opened) {
             .rejected => |reason| return fail(out, reason),
             .session => |*session| {
                 defer session.deinit();
+                if (s.waiter) |waiter| {
+                    const signature = session.waits_for.?;
+                    const found = try waiter.poll(waiter.context, arena, signature.name, args.wait_key) orelse return s.report(arena, out, .{
+                        .outcome = .{ .suspended = .{ .snapshot = bytes, .wait_key = args.wait_key, .capability = signature } },
+                    });
+                    if (try session.provide(arena, found)) |reason| return fail(out, reason);
+                }
                 // Before the script continues, so that nothing can run twice.
                 if (!s.store.take(id)) return fail(out, unknown);
                 return s.report(arena, out, try session.run(arena));
@@ -236,8 +263,11 @@ pub const Server = struct {
                 try data_module.writeString(suspended.wait_key, &text.writer);
                 try text.writer.writeByte('}');
                 try texts.append(arena, text.written());
-                try texts.append(arena, try std.fmt.allocPrint(arena, "The script waits for `{s}`. When that is ready, call resume with this " ++
-                    "snapshot and wait_key, and `value` of type {f}, or `error` if it failed.", .{ suspended.capability.name, suspended.capability.returns }));
+                try texts.append(arena, if (s.waiter != null)
+                    try std.fmt.allocPrint(arena, "`{s}` is not ready yet. Call resume with this snapshot and wait_key to go on waiting.", .{suspended.capability.name})
+                else
+                    try std.fmt.allocPrint(arena, "The script waits for `{s}`. When that is ready, call resume with this " ++
+                        "snapshot and wait_key, and `value` of type {f}, or `error` if it failed.", .{ suspended.capability.name, suspended.capability.returns }));
             } else {
                 is_error = true;
                 try texts.append(arena, try std.fmt.allocPrint(arena, "The script waits for `{s}`, but its state could not be saved, so it cannot " ++
@@ -245,7 +275,18 @@ pub const Server = struct {
             },
         }
         if (result.logs.len != 0) try texts.append(arena, try std.fmt.allocPrint(arena, "log:\n{s}", .{try std.mem.join(arena, "\n", result.logs)}));
-        return finish(out, texts.items, is_error, result.gas_used);
+        return finish(out, texts.items, result.attachments, is_error, result.gas_used);
+    }
+
+    fn listTools(s: *const Server, out: *Writer) Writer.Error!void {
+        try out.writeAll("{\"tools\":[");
+        for (TOOLS, 0..) |tool, i| {
+            try out.print("{s}{{\"name\":\"{s}\",\"description\":\"", .{ if (i == 0) "" else ",", tool.name });
+            try data_module.writeEscaped(tool.description, out);
+            if (std.mem.eql(u8, tool.name, "exec")) try data_module.writeEscaped(s.example, out);
+            try out.print("\",\"inputSchema\":{s}}}", .{tool.schema});
+        }
+        try out.writeAll("]}");
     }
 };
 
@@ -265,27 +306,29 @@ fn reject(out: *Writer, id: Data, code: Code, message: []const u8) Writer.Error!
     return true;
 }
 
-fn listTools(out: *Writer) Writer.Error!void {
-    try out.writeAll("{\"tools\":[");
-    for (TOOLS, 0..) |tool, i| {
-        try out.print("{s}{{\"name\":\"{s}\",\"description\":", .{ if (i == 0) "" else ",", tool.name });
-        try data_module.writeString(tool.description, out);
-        try out.print(",\"inputSchema\":{s}}}", .{tool.schema});
-    }
-    try out.writeAll("]}");
-}
-
 fn fail(out: *Writer, text: []const u8) Writer.Error!void {
-    return finish(out, &.{text}, true, null);
+    return finish(out, &.{text}, &.{}, true, null);
 }
 
 /// Writes the result of a tool.
-fn finish(out: *Writer, texts: []const []const u8, is_error: bool, gas_used: ?u64) Writer.Error!void {
+fn finish(out: *Writer, texts: []const []const u8, blobs: []const Blob, is_error: bool, gas_used: ?u64) Writer.Error!void {
     try out.writeAll("{\"content\":[");
     for (texts, 0..) |text, i| {
         try out.print("{s}{{\"type\":\"text\",\"text\":", .{if (i == 0) "" else ","});
         try data_module.writeString(text, out);
         try out.writeByte('}');
+    }
+    for (blobs) |blob| {
+        const is_image = std.ascii.startsWithIgnoreCase(blob.media_type, "image/");
+        if (is_image) {
+            try out.writeAll(",{\"type\":\"image\",\"data\":\"");
+        } else {
+            try out.print(",{{\"type\":\"resource\",\"resource\":{{\"uri\":\"{s}\",\"blob\":\"", .{&blob.name});
+        }
+        try std.base64.standard.Encoder.encodeWriter(out, blob.bytes);
+        try out.writeAll("\",\"mimeType\":");
+        try data_module.writeString(blob.media_type, out);
+        try out.writeAll(if (is_image) "}" else "}}");
     }
     try out.writeByte(']');
     if (is_error) try out.writeAll(",\"isError\":true");
@@ -468,6 +511,9 @@ pub const Options = struct {
     version: []const u8 = "0.1.0",
     /// Added to the text of `--help`.
     about: []const u8 = "",
+    instructions: []const u8 = INSTRUCTIONS,
+    example: []const u8 = EXAMPLE,
+    waiter: ?Server.Waiter = null,
 };
 
 /// A whole program: reads the command line, then serves stdin and stdout.
@@ -483,7 +529,15 @@ pub fn main(init: std.process.Init, options: Options) !u8 {
     var out_file = Io.File.stdout().writerStreaming(io, &out_buffer);
     const out = &out_file.interface;
 
-    var server: Server = .{ .engine = options.engine, .store = .{ .gpa = init.gpa }, .name = options.name, .version = options.version };
+    var server: Server = .{
+        .engine = options.engine,
+        .store = .{ .gpa = init.gpa },
+        .name = options.name,
+        .version = options.version,
+        .instructions = options.instructions,
+        .example = options.example,
+        .waiter = options.waiter,
+    };
     defer server.store.deinit();
     var key: [32]u8 = undefined;
 
@@ -729,6 +783,96 @@ test "a snapshot resumes once from a directory" {
     const name = Store.fileName(Store.parseId(handle).?);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = &name, .data = "changed" });
     try testing.expect(std.mem.startsWith(u8, try f.resumeWith(handle, "run \"7\"", .{ .string = "ok" }), "error: no script"));
+}
+
+/// Answers for `Ci.wait`.
+const Runs = struct {
+    answer: ?engine_module.Answer = null,
+    polled: u32 = 0,
+
+    fn poll(context: *anyopaque, _: Allocator, tool: []const u8, wait_key: []const u8) error{OutOfMemory}!?engine_module.Answer {
+        const runs: *Runs = @ptrCast(@alignCast(context));
+        runs.polled += 1;
+        if (!std.mem.eql(u8, tool, "ci.wait") or !std.mem.eql(u8, wait_key, "run \"7\"")) return .{ .failed = "another wait" };
+        return runs.answer;
+    }
+};
+
+test "a host that knows how a wait ends" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    var runs: Runs = .{};
+    f.server.waiter = .{ .context = &runs, .poll = Runs.poll };
+    const script = "try { return ci.wait({ id: 7 }) } catch e { return e.code + \": \" + e.message }";
+    const suspended = try f.exec(script);
+    const handle = try f.handleIn(suspended);
+    try testing.expect(std.mem.find(u8, suspended, "`ci.wait` is not ready yet.") != null);
+
+    try testing.expect(std.mem.startsWith(u8, try f.resumeWith(handle, "run \"7\"", .{ .string = "forged" }), "error: this server finds out"));
+    try testing.expect(std.mem.find(u8, try f.resumeWith(handle, "run 7", .null), "wait key") != null);
+    try testing.expectEqual(0, runs.polled);
+    // Nothing is lost while there is no answer, or a wrong one.
+    try testing.expectEqualStrings(suspended, try f.resumeWith(handle, "run \"7\"", .null));
+    runs.answer = .{ .value = .{ .int = 1 } };
+    try testing.expect(std.mem.startsWith(u8, try f.resumeWith(handle, "run \"7\"", .null), "error: `value` must be string"));
+    runs.answer = .{ .value = .{ .string = "passed" } };
+    try testing.expectEqualStrings("\"passed\"", try f.resumeWith(handle, "run \"7\"", .null));
+    try testing.expectEqual(3, runs.polled);
+    try testing.expect(std.mem.startsWith(u8, try f.resumeWith(handle, "run \"7\"", .null), "error: no script"));
+    try testing.expectEqual(3, runs.polled);
+
+    runs.answer = .{ .raised = .{ .code = "Timeout", .message = "too slow" } };
+    try testing.expectEqualStrings("\"Timeout: too slow\"", try f.resumeWith(try f.handleIn(try f.exec(script)), "run \"7\"", .null));
+}
+
+const Files = struct {
+    pub const docs = .{ .read = "Read a file" };
+    pub fn read(call: *registry_module.Call, args: struct { type: []const u8 }) ![]const u8 {
+        return call.attach(args.type, "\x00\xff\"\n");
+    }
+};
+
+test "binary results become content" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var blobs: @import("blobs.zig").Blobs = .{ .gpa = testing.allocator };
+    defer blobs.deinit();
+    f.server.engine.registry = .init(.{ .files = Files });
+    f.server.engine.blobs = &blobs;
+    const line =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exec","arguments":{"script":"[files.read({ type: 'image/png' }), files.read({ type: 'x/\"y' })]"}}}
+    ;
+    const answer = try data_module.parseJson(a, (try f.server.handle(a, line)).?);
+    const content = answer.get("result").?.get("content").?.list;
+    try testing.expectEqual(3, content.len);
+    const names = (try data_module.parseJson(a, content[0].get("text").?.string)).list;
+
+    try testing.expectEqualStrings("image", content[1].get("type").?.string);
+    try testing.expectEqualStrings("image/png", content[1].get("mimeType").?.string);
+    try testing.expectEqualStrings("resource", content[2].get("type").?.string);
+    const resource = content[2].get("resource").?;
+    try testing.expectEqualStrings("x/\"y", resource.get("mimeType").?.string);
+    try testing.expectEqualStrings(names[1].string, resource.get("uri").?.string);
+    for ([_]Data{ content[1].get("data").?, resource.get("blob").? }) |encoded| {
+        var bytes: [4]u8 = undefined;
+        try testing.expectEqual(4, try std.base64.standard.Decoder.calcSizeForSlice(encoded.string));
+        try std.base64.standard.Decoder.decode(&bytes, encoded.string);
+        try testing.expectEqualStrings("\x00\xff\"\n", &bytes);
+    }
+}
+
+test "a host describes itself" {
+    var f: Fixture = .{};
+    defer f.deinit();
+    f.server.instructions = "Mind the \"gap\".";
+    f.server.example = "say(\"hi\")";
+    const a = f.arena.allocator();
+    const hello = (try f.server.handle(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"\"}}")).?;
+    try testing.expectEqualStrings(f.server.instructions, (try data_module.parseJson(a, hello)).get("result").?.get("instructions").?.string);
+    const list = (try f.server.handle(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+    const exec = (try data_module.parseJson(a, list)).get("result").?.get("tools").?.list[1];
+    try testing.expect(std.mem.endsWith(u8, exec.get("description").?.string, "\nExample:\nsay(\"hi\")"));
 }
 
 test "a full store drops the oldest" {

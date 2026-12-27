@@ -10,6 +10,7 @@ pub const value = @import("value.zig");
 pub const compiler = @import("compiler.zig");
 pub const vm = @import("vm.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const blobs = @import("blobs.zig");
 pub const registry = @import("registry.zig");
 pub const engine = @import("engine.zig");
 pub const mcp = @import("mcp.zig");

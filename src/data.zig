@@ -105,6 +105,12 @@ pub fn writeFloat(f: f64, writer: *Writer) Writer.Error!void {
 
 pub fn writeString(s: []const u8, writer: *Writer) Writer.Error!void {
     try writer.writeByte('"');
+    try writeEscaped(s, writer);
+    try writer.writeByte('"');
+}
+
+/// The inside of a JSON string, for text that is written in parts.
+pub fn writeEscaped(s: []const u8, writer: *Writer) Writer.Error!void {
     var start: usize = 0;
     for (s, 0..) |c, i| {
         if (c >= 0x20 and c != '"' and c != '\\') continue;
@@ -120,7 +126,6 @@ pub fn writeString(s: []const u8, writer: *Writer) Writer.Error!void {
         }
     }
     try writer.writeAll(s[start..]);
-    try writer.writeByte('"');
 }
 
 pub const ParseError = Allocator.Error || error{ InvalidJson, NestingTooDeep };

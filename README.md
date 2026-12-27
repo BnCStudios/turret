@@ -82,6 +82,30 @@ A tool that has to wait returns `Outcome(T)` with a wait key. `exec` then answer
 and `resume` takes both plus the result. Start the server with `--state-dir DIR` to keep snapshots across restarts, and
 with `--key-file FILE` to sign them.
 
+## In a program of your own
+
+A program that has other uses for stdin and stdout, or that serves HTTP, keeps a `turret.mcp.Server` instead of calling
+`mcp.main`. `serve` connects it to any reader and writer, and `handle` answers one message, such as the body of a POST
+request. It returns null for a notification, which needs no answer.
+
+```zig
+var server: turret.mcp.Server = .{ .engine = engine, .store = .{ .gpa = gpa }, .name = "my-tools", .version = "1.0.0" };
+defer server.store.deinit();
+const answer = try server.handle(arena, body);
+```
+
+- **Waits that end inside the host.** Set `Server.waiter` if the program itself finds out how a wait ends. `resume` then
+  asks it instead of the client, which passes only the snapshot and the wait key. A snapshot is used up only once there
+  is an answer.
+- **Pictures and other binary results.** Point `Engine.blobs` to a `turret.blobs.Blobs`. A tool calls
+  `call.attach("image/png", bytes)` and returns the name it gets. If the script returns that name, the answer has the
+  picture as MCP content next to the JSON. A script that makes ten pictures and returns one sends one. Blobs live in
+  memory, and the oldest go first.
+- **Errors that a script can tell apart.** `return call.raise(error.Stale, "revision {d} is over", .{n})` sets both
+  `code` and `message` of the error that `catch` gets.
+- **Your own words.** `Server.instructions` and `Server.example` replace the text that clients see. The example should
+  be a script that calls your tools.
+
 ## Language
 
 ```
@@ -139,6 +163,7 @@ hint: git.log({ limit?: int = 10, author?: string|null }) -> [{ sha: string, aut
 | `value` `vm` `library` | Pointer-free heap with a copying collector, the interpreter, the builtins |
 | `snapshot` | Saves and restores a waiting machine |
 | `registry` | Derives signatures, decoders and encoders from Zig functions; holds the secrets |
+| `blobs` | Holds binary results, which scripts know only by name |
 | `engine` `mcp` | Connects a machine with a registry; serves it as MCP over stdio |
 
 **A snapshot carries the source, not bytecode.** Resuming compiles it again and compares a hash of the program and of
@@ -158,7 +183,8 @@ them, so a callback can wait for a tool like any other code.
 - A handle works once. After a successful resume it is gone, so finished calls are not repeated. Two scripts in exactly
   the same state, with the same wait key, share one handle.
 - As a second line of defence, the raw bytes of every stored secret are cut from tool results, errors and wait keys. An
-  encoded form, such as Base64, is not recognized; a tool must not return one.
+  encoded form, such as Base64, is not recognized; a tool must not return one. A binary result with such bytes is
+  refused.
 - Tools run with the rights of the host. The limits cover the script, not what a tool does.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
