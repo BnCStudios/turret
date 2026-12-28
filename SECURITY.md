@@ -27,6 +27,8 @@ with you.
 - **Limits.** A script that gets past its gas, memory, stack or call depth limit, or that crashes or hangs the host.
 - **Opaque handles.** A script that reads the bytes of a secret or forges a handle, or a stored secret that appears
   verbatim in a tool result, an error or a wait key.
+- **Guards.** A tool that runs although a guard in `Engine.guards` denied the call or failed. Text that a check in
+  `src/guards/` allows against its documentation.
 - **Snapshots.** Bytes that crash the decoder, or that it accepts although they describe an invalid machine. With a key,
   any changed snapshot that is accepted. In the MCP server, a handle that names a file outside the state directory or
   that can be resumed twice.

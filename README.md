@@ -31,6 +31,7 @@ Needs Zig 0.17.1.
 zig build                                   # zig-out/bin/turret serves 50 example tools over MCP on stdio
 zig build test                              # all tests; add -Doptimize=ReleaseSafe for the optimized build
 zig build check-wasm                        # the core for wasm32-freestanding
+zig build check-guards                      # src/guards/ uses no I/O, clock or allocator
 zig build audit                             # tests in Debug and ReleaseSafe, freestanding and consumer builds
 zig build bench
 ```
@@ -106,6 +107,35 @@ const answer = try server.handle(arena, body);
 - **Your own words.** `Server.instructions` and `Server.example` replace the text that clients see. The example should
   be a script that calls your tools.
 
+## Guards
+
+`Engine.guards` are asked in order before each tool call. The first denial wins: the tool does not run, and the script
+gets an error that it can catch. A guard that fails with an error denies the call too, with the code `GuardFailed`.
+Without guards, every registered tool may be called.
+
+```zig
+const Guard = turret.engine.Guard;
+
+fn check(_: *anyopaque, _: std.mem.Allocator, attempt: Guard.Attempt) anyerror!Guard.Verdict {
+    const url = attempt.args.get("url") orelse return .allow;
+    if (url != .string) return error.UrlIsNotText;
+    const verdict = turret.guards.tool_call.checkUrl(url.string, &.{"api.example.com"});
+    return if (verdict.allowed()) .allow else .{ .deny = .{ .code = "UrlDenied", .message = @tagName(verdict) } };
+}
+// .engine = .{ ..., .guards = &.{.{ .context = &state, .check = check }} }
+```
+
+`turret.guards` has checks to build on: `tool_call` for tool names, URLs and paths, `rate_window`, `spend_cap` and
+`json_depth`. They are pure functions. The host keeps their state and supplies the time.
+[tests/guards.zig](tests/guards.zig) combines all of them.
+
+- The checks read text. They do not resolve host names, follow redirects or symbolic links, or open anything, so a tool
+  still has to do that safely.
+- A guard is host code. It sees all arguments, with secrets as handles. A field that the script left out is missing,
+  even if the tool has a default for it.
+- A script can catch a denial and try something else. To limit how often, count in the guard.
+- A tool that a suspended script waits for has run already, so resuming does not ask the guards about it again.
+
 ## Language
 
 ```
@@ -164,7 +194,8 @@ hint: git.log({ limit?: int = 10, author?: string|null }) -> [{ sha: string, aut
 | `snapshot` | Saves and restores a waiting machine |
 | `registry` | Derives signatures, decoders and encoders from Zig functions; holds the secrets |
 | `blobs` | Holds binary results, which scripts know only by name |
-| `engine` `mcp` | Connects a machine with a registry; serves it as MCP over stdio |
+| `engine` `mcp` | Connects a machine with a registry, and asks the guards before each call; serves it as MCP over stdio |
+| `guards/` | Pure checks of tool names, URLs, paths, rates, spending and JSON depth, for a host to use in its guards |
 
 **A snapshot carries the source, not bytecode.** Resuming compiles it again and compares a hash of the program and of
 the signatures it uses. A snapshot therefore cannot contain code that the compiler would not produce. Everything else in

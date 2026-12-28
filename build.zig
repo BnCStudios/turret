@@ -1,5 +1,8 @@
 const std = @import("std");
 
+/// Every file in `src/guards/`. A test compares this with the directory.
+const GUARD_FILES = [_][]const u8{ "guards.zig", "json_depth.zig", "rate_window.zig", "spend_cap.zig", "tool_call.zig" };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -41,6 +44,10 @@ pub fn build(b: *std.Build) void {
     const native_step = b.step("check-freestanding", "Compile the core for x86_64-freestanding-none");
     native_step.dependOn(&native.step);
 
+    const guards_step = b.step("check-guards", "Check that the guards use nothing outside of themselves");
+    addLeakControl(b, target, guards_step);
+    test_step.dependOn(guards_step);
+
     // A separate build, so that it sees the package the way a dependent does.
     const consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run", "-j2" });
     consumer.setCwd(b.path("examples/consumer_smoke"));
@@ -57,6 +64,7 @@ pub fn build(b: *std.Build) void {
             _ = addSuites(b, target, mode, rootModule(b, target, mode), audit, audit);
         }
     }
+    audit.dependOn(guards_step);
     audit.dependOn(native_step);
     audit.dependOn(wasm_step);
     audit.dependOn(consumer_step);
@@ -83,6 +91,7 @@ fn addSuites(
         module(b, "tests/sandbox.zig", target, optimize, turret),
         module(b, "tests/snapshot.zig", target, optimize, turret),
         module(b, "tests/fuzz.zig", target, optimize, turret),
+        module(b, "tests/guards.zig", target, optimize, turret),
     };
     for (suites) |suite| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = suite })).step);
@@ -94,6 +103,65 @@ fn addSuites(
     stdio.addOptions("options", options);
     stdio_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = stdio })).step);
     return exe;
+}
+
+/// Two checks keep the guards free of I/O, clocks and allocation. A gate reads
+/// their source and accepts only names on a list. Then they are compiled
+/// without an operating system. Each check is itself checked with fixtures.
+fn addLeakControl(b: *std.Build, target: std.Build.ResolvedTarget, step: *std.Build.Step) void {
+    const tests = b.addRunArtifact(b.addTest(.{ .name = "guards gate", .root_module = gateModule(b, target, "src/guards", &GUARD_FILES) }));
+    tests.setCwd(b.path("."));
+    // A new file in the directory is not an input that the cache knows of.
+    tests.has_side_effects = true;
+    step.dependOn(&tests.step);
+
+    const fixtures = "tests/leak_control/fixtures";
+    const unlisted = "is not on the list of what may be used from `std`";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "clean.zig", null },
+        .{ "files.zig", "files.zig:6: `Io.Dir` " ++ unlisted },
+        .{ "net.zig", "net.zig:6: `Io.net` " ++ unlisted },
+        .{ "process.zig", "process.zig:6: `process.getBaseAddress` " ++ unlisted },
+        .{ "clock.zig", "clock.zig:7: `Io.Threaded` " ++ unlisted },
+        .{ "alias.zig", "alias.zig:4: `std` must be followed by a name from the list" },
+    };
+    for (cases) |case| {
+        const name, const refusal = case;
+        const gate = b.addObject(.{ .name = b.fmt("gate {s}", .{name}), .root_module = gateModule(b, target, fixtures, &.{name}) });
+        if (refusal) |message| gate.expect_errors = .{ .contains = message };
+        step.dependOn(&gate.step);
+    }
+
+    const queries = [_]std.Target.Query{
+        .{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none },
+        .{ .cpu_arch = .wasm32, .os_tag = .freestanding },
+    };
+    for (queries) |query| {
+        const bare = b.resolveTargetQuery(query);
+        step.dependOn(&bareGuards(b, bare, "src/guards/guards.zig").step);
+        step.dependOn(&bareGuards(b, bare, fixtures ++ "/clean.zig").step);
+        const clock = bareGuards(b, bare, fixtures ++ "/clock.zig");
+        // The first thing that `std.Io.Threaded` misses on such a target.
+        clock.expect_errors = .{ .contains = "has no member named 'getrandom'" };
+        step.dependOn(&clock.step);
+    }
+}
+
+fn gateModule(b: *std.Build, target: std.Build.ResolvedTarget, directory: []const u8, files: []const []const u8) *std.Build.Module {
+    const gate = module(b, "tests/leak_control/gate.zig", target, .Debug, null);
+    const options = b.addOptions();
+    options.addOption([]const u8, "directory", directory);
+    options.addOption([]const []const u8, "files", files);
+    gate.addOptions("options", options);
+    // Lets the gate embed them, although they are outside of its directory.
+    for (files) |name| gate.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("{s}/{s}", .{ directory, name })) });
+    return gate;
+}
+
+fn bareGuards(b: *std.Build, target: std.Build.ResolvedTarget, path: []const u8) *std.Build.Step.Compile {
+    const root = module(b, "tests/leak_control/freestanding.zig", target, .Debug, null);
+    root.addImport("guards", module(b, path, target, .Debug, null));
+    return b.addObject(.{ .name = "bare guards", .root_module = root });
 }
 
 fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
