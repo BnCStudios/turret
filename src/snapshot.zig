@@ -1,20 +1,16 @@
-//! The complete state of a waiting script as bytes.
+//! The complete state of a waiting script as bytes: "TRTS", u16 version, u8
+//! flags, u8 reserved, u32 body length, the body (see `freeze`), and 32 bytes
+//! of SHA-256, or HMAC-SHA-256 with a key. Integers are little endian.
 //!
-//! A snapshot holds the source of the script, not its bytecode. Resuming
-//! compiles the source again, which gives the same program, and checks that by
-//! hash. So a snapshot cannot carry code the compiler would not produce.
-//!
-//! Layout, with integers in little endian:
-//!
-//!     "TRTS"  u16 version  u8 flags  u8 reserved  u32 body length
-//!     body: variable-length integers, see `freeze`
-//!     32 bytes: SHA-256 of everything before, or HMAC-SHA-256 with a key
+//! It holds the source, not the bytecode. Resuming compiles it again and
+//! compares a hash, so it cannot carry code the compiler would not produce.
 //!
 //! The checksum finds damage. Only a key finds deliberate changes, so use one
 //! if snapshots pass through hands you do not trust. Either way, `thaw` checks
 //! every index, tag and length, and a snapshot it accepts is safe to run.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -61,6 +57,7 @@ pub fn freeze(arena: Allocator, vm: *Vm, signatures: []const Signature, wait_key
     // Afterwards the heap holds only live objects, in the order in which they
     // are reached from the roots.
     vm.compact();
+    if (builtin.optimize == .debug) vm.assertInvariants();
     var out: Writer.Allocating = .init(arena);
     encode(&out.writer, vm, signatures, wait_key) catch return error.OutOfMemory;
     const bytes = out.written();
@@ -280,7 +277,17 @@ pub fn thaw(
 
     try checkFrames(&vm, pending);
     vm.pending = pending;
+    if (builtin.optimize == .debug) assertInvariants(&vm);
     return vm;
+}
+
+/// Panics, in every build mode, if `vm` is not in a state that `thaw` can
+/// return: one that waits for a capability, and keeps the invariants of a
+/// machine and the stricter rules for the operands in a snapshot.
+pub fn assertInvariants(vm: *const Vm) void {
+    vm.assertInvariants();
+    const pending = vm.pending orelse @panic("a restored script does not wait for a result");
+    checkFrames(vm, pending) catch @panic("a frame of a restored script has the wrong shape");
 }
 
 /// Each frame must have the exact shape that the verifier worked out for the

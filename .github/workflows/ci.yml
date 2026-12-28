@@ -32,7 +32,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting
-        run: zig fmt --check build.zig build.zig.zon src examples tests
+        run: zig fmt --check build.zig build.zig.zon src examples tests tools
 
       - name: Test
         run: zig build test -j2 --summary all

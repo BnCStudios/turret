@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const bytecode = @import("bytecode.zig");
 const host = @import("data.zig");
+const invariants = @import("invariants.zig");
 const library = @import("library.zig");
 const value = @import("value.zig");
 const Closest = @import("diagnostic.zig").Closest;
@@ -167,6 +168,13 @@ pub const Vm = struct {
         const lines = try arena.alloc([]const u8, vm.heap.count(vm.log));
         for (lines, 0..) |*line, i| line.* = try arena.dupe(u8, vm.heap.string(vm.heap.item(vm.log, @intCast(i))));
         return lines;
+    }
+
+    /// Panics, in every build mode, if the machine is not in a state that
+    /// `run` and `reply` can leave behind. For tests and debugging: it reads
+    /// the whole heap.
+    pub fn assertInvariants(vm: *const Vm) void {
+        if (invariants.violation(vm)) |what| @panic(what);
     }
 
     // Faults

@@ -1,22 +1,15 @@
-//! Turns plain Zig structs into capabilities a script can call.
+//! Turns plain Zig structs into capabilities a script can call, as in
+//! `Registry.init(.{ .git = Git })`.
 //!
-//! ```
-//! const Git = struct {
-//!     pub const docs = .{ .log = "List recent commits" };
-//!     pub fn log(call: *Call, args: struct { limit: u32 = 10 }) ![]const Commit { ... }
-//! };
-//! const tools = Registry.init(.{ .git = Git });
-//! ```
+//! A tool is a public function whose first parameter is `*Call`, and it returns
+//! `T`, `!T` or `Outcome(T)`. The struct must also declare `pub const docs`,
+//! with one line of text for each tool, as in `.{ .log = "List commits" }`.
+//! Everything else in it is ignored. The signature, the decoder and the encoder
+//! come from the type of the tool, so they cannot disagree with the code.
 //!
-//! A tool is a public function whose first parameter is `*Call`. Everything
-//! else in the struct is ignored. It returns `T`, `!T` or `Outcome(T)`. The
-//! signature, the decoder of the arguments and the encoder of the result come
-//! from its type, so they cannot disagree with the code.
-//!
-//! Supported types: `bool`, integers, floats, exhaustive enums, `[]const u8`
-//! as text, const slices, optionals, structs, `SecretHandle`, `Data` for any
-//! value, and `void`. In arguments, a field with a default and an optional
-//! field may be left out.
+//! Supported types: `bool`, integers, floats, exhaustive enums, `[]const u8` as
+//! text, const slices, optionals, structs, `SecretHandle`, `Data` for any value,
+//! and `void`. Arguments with a default, and optional ones, may be left out.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

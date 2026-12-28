@@ -2,6 +2,11 @@
 
 A small script engine for agents that call tools, written in Zig with no dependencies.
 
+Agents usually call tools one at a time: every schema sits in the context, every result goes through the model, and a
+slow job holds the session open or loses its place. Letting the model write code instead means running untrusted code.
+turret takes a third way: the agent sends one short script, which can reach nothing but the tools you register, and
+which can stop in the middle, be saved, and continue in another process.
+
 An agent that sees 100 tools pays for 100 schemas in its context, and for a round trip per call. Here it sees three:
 `discover` finds tools, `exec` runs a script that calls them, and `resume` continues a script that had to wait. The
 schemas of all three take 1,884 bytes, no matter how many tools the host registers.
@@ -33,6 +38,7 @@ zig build test                              # all tests; add -Doptimize=ReleaseS
 zig build check-wasm                        # the core for wasm32-freestanding
 zig build check-guards                      # src/guards/ uses no I/O, clock or allocator
 zig build audit                             # tests in Debug and ReleaseSafe, freestanding and consumer builds
+zig build audit-map                         # prints the modules, build steps and entrypoints
 zig build bench
 ```
 
@@ -196,6 +202,7 @@ hint: git.log({ limit?: int = 10, author?: string|null }) -> [{ sha: string, aut
 | `bytecode` | 32-bit instructions, and the verifier that proves every jump, slot and stack access in range |
 | `value` `vm` `library` | Pointer-free heap with a copying collector, the interpreter, the builtins |
 | `snapshot` | Saves and restores a waiting machine |
+| `invariants` | States what is true of a machine at rest, for tests and Debug builds |
 | `registry` | Derives signatures, decoders and encoders from Zig functions; holds the secrets |
 | `blobs` | Holds binary results, which scripts know only by name |
 | `engine` `mcp` | Connects a machine with a registry, and asks the guards before each call; serves it as MCP over stdio |
