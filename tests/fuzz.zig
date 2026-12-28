@@ -78,6 +78,7 @@ fn drive(arena: Allocator, module: *const bytecode.Module, limits: Limits, mode:
             },
             .call => |call| {
                 calls += 1;
+                vm.assertInvariants();
                 if (mode == .restored) {
                     const bytes = try snapshot.freeze(arena, &vm, registry.signatures, "k", null);
                     const opened = try snapshot.open(bytes, null);
@@ -89,6 +90,7 @@ fn drive(arena: Allocator, module: *const bytecode.Module, limits: Limits, mode:
                     vm.deinit();
                     vm = restored;
                     restored = undefined;
+                    snapshot.assertInvariants(&vm);
                     try testing.expectEqualSlices(u8, bytes, try snapshot.freeze(arena, &vm, registry.signatures, "k", null));
                 }
                 const failed = if (call.capability == 1)
@@ -1007,6 +1009,7 @@ test "forged snapshots" {
         var vm = snapshot.thaw(testing.allocator, opened, original.module, registry.signatures, "k", limits) catch continue;
         defer vm.deinit();
         accepted += 1;
+        snapshot.assertInvariants(&vm);
         // What was accepted has one form, and is safe to run.
         const again = try snapshot.freeze(a, &vm, registry.signatures, "k", null);
         var copy = try snapshot.thaw(testing.allocator, try snapshot.open(again, null), original.module, registry.signatures, "k", limits);
@@ -1020,6 +1023,132 @@ test "forged snapshots" {
         _ = try vm.logs(a);
     }
     try expectMany(accepted, 2000);
+}
+
+/// What a machine did until it stopped, and the arguments if it waits.
+const Step = struct { text: []const u8, args: ?Data };
+
+fn step(arena: Allocator, vm: *Vm) !Step {
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var args: ?Data = null;
+    if (vm.run(arena)) |event| switch (event) {
+        .done => |data| try writeJson(data, w),
+        .call => |call| {
+            args = call.args;
+            try w.print("call {d} ", .{call.capability});
+            writeJson(call.args, w) catch |err| switch (err) {
+                error.SecretEscape => try w.writeAll("<secret>"),
+                else => |e| return e,
+            };
+        },
+    } else |err| try w.print("{t} {s}: {s} @{d}", .{ err, vm.failure.code, vm.failure.message, vm.failure.position });
+    for (try vm.logs(arena)) |line| try w.print("\n{s}", .{line});
+    vm.assertInvariants();
+    return .{ .text = out.written(), .args = args };
+}
+
+fn randomData(arena: Allocator, r: Random, depth: u8) !Data {
+    switch (r.uintLessThan(u8, if (depth == 0) 6 else 8)) {
+        0 => return .null,
+        1 => return .{ .bool = r.boolean() },
+        2 => return .{ .int = r.int(i64) },
+        3 => return .{ .float = r.floatNorm(f64) },
+        4 => return .{ .string = pick(r, []const u8, &.{ "", "job", "caf\u{e9}", "a longer text that fills several words" }) },
+        5 => return .{ .secret = .fromName("key") },
+        6 => {
+            const items = try arena.alloc(Data, r.uintLessThan(usize, 6));
+            for (items) |*item| item.* = try randomData(arena, r, depth - 1);
+            return .{ .list = items };
+        },
+        else => {
+            const fields = try arena.dupe(Data.Field, &.{ .{ .name = "a", .value = .null }, .{ .name = "id", .value = .null } });
+            for (fields) |*field| field.value = try randomData(arena, r, depth - 1);
+            return .{ .record = fields };
+        },
+    }
+}
+
+/// Saves the machine, and puts one in its place that knows only the bytes.
+fn replace(arena: Allocator, r: Random, vm: *Vm, limits: Limits) !void {
+    var secret: snapshot.Key = undefined;
+    r.bytes(&secret);
+    const key: ?*const snapshot.Key = if (r.boolean()) &secret else null;
+    const bytes = try snapshot.freeze(arena, vm, registry.signatures, "k", key);
+
+    const bit = r.uintLessThan(usize, 8 * bytes.len);
+    const damaged = try arena.dupe(u8, bytes);
+    damaged[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+    try testing.expect(std.meta.isError(snapshot.open(damaged, key)));
+
+    const opened = try snapshot.open(bytes, key);
+    const module = (try compile(arena, opened.source)).?;
+    try testing.expectError(error.WrongWaitKey, snapshot.thaw(testing.allocator, opened, module, registry.signatures, "other", limits));
+    const restored = try snapshot.thaw(testing.allocator, opened, module, registry.signatures, "k", limits);
+    vm.deinit();
+    vm.* = restored;
+    snapshot.assertInvariants(vm);
+    try testing.expectEqualSlices(u8, bytes, try snapshot.freeze(arena, vm, registry.signatures, "k", key));
+}
+
+test "a chaotic host" {
+    // Two machines run the same program and get the same random answers. One
+    // is left alone. The other is compacted, saved and replaced at random.
+    var prng: Random.DefaultPrng = .init(SEED);
+    const r = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var replaced: usize = 0;
+    var finished: usize = 0;
+    for (0..1000 * SCALE) |i| {
+        _ = arena.reset(.retain_capacity);
+        const source = if (i % 8 == 0) pick(r, []const u8, &corpus) else try generate(a, r);
+        errdefer std.debug.print("source {d}:\n{s}\n", .{ i, source });
+        const module = (try compile(a, source)).?;
+        const limits: Limits = .{
+            .gas = r.intRangeAtMost(u64, 200, 20_000),
+            .memory = if (r.boolean()) 64 * 1024 else r.intRangeAtMost(u32, 256, 6000),
+            .frames = 40,
+            .stack = 2048,
+        };
+        var calm = Vm.init(testing.allocator, module, limits) catch continue;
+        defer calm.deinit();
+        var shaken: Vm = try .init(testing.allocator, module, limits);
+        defer shaken.deinit();
+        while (true) {
+            const expected = try step(a, &calm);
+            const got = try step(a, &shaken);
+            try testing.expectEqualStrings(expected.text, got.text);
+            try testing.expectEqual(calm.gas, shaken.gas);
+            const args = expected.args orelse {
+                finished += 1;
+                break;
+            };
+            for (0..r.uintLessThan(usize, 4)) |_| {
+                if (r.boolean()) shaken.compact() else {
+                    try replace(a, r, &shaken, limits);
+                    replaced += 1;
+                }
+                shaken.assertInvariants();
+            }
+            const refuse = r.uintLessThan(u8, 4) == 0;
+            const data = if (r.boolean()) args else try randomData(a, r, 3);
+            const one = if (refuse) calm.replyError("Refused", "not today") else calm.reply(data);
+            const other = if (refuse) shaken.replyError("Refused", "not today") else shaken.reply(data);
+            try testing.expectEqual(one, other);
+            one catch {
+                try testing.expectEqualStrings(calm.failure.code, shaken.failure.code);
+                try testing.expectEqualStrings(calm.failure.message, shaken.failure.message);
+                break;
+            };
+        }
+        try testing.expectEqual(calm.gas, shaken.gas);
+        calm.assertInvariants();
+        shaken.assertInvariants();
+    }
+    try expectMany(replaced, 500);
+    try expectMany(finished, 500);
 }
 
 test "damaged snapshots" {

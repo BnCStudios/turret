@@ -3,16 +3,7 @@
 //!
 //! `Server.handle` turns one line into at most one line and knows nothing of
 //! transports. `serve` connects it to a reader and a writer, and `main` is a
-//! complete program for a host:
-//!
-//! ```
-//! pub fn main(init: std.process.Init) !u8 {
-//!     return turret.mcp.main(init, .{
-//!         .name = "files",
-//!         .engine = .{ .gpa = init.gpa, .registry = .init(.{ .files = Files }) },
-//!     });
-//! }
-//! ```
+//! complete program for a host. `src/main.zig` shows how to call it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

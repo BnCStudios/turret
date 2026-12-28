@@ -3,6 +3,16 @@ const std = @import("std");
 /// Every file in `src/guards/`. A test compares this with the directory.
 const GUARD_FILES = [_][]const u8{ "guards.zig", "json_depth.zig", "rate_window.zig", "spend_cap.zig", "tool_call.zig" };
 
+/// Where to start reading. `audit-map` prints it, and fails if one is missing.
+const ENTRYPOINTS = [_][]const u8{
+    "src/root.zig: the `turret` module, for a host",
+    "src/main.zig: the `turret` program, which serves the example tools",
+    "examples/showcase.zig: the example tools",
+    "examples/bench.zig: the measurements in the README",
+    "examples/freestanding.zig: the core without an operating system",
+    "examples/consumer_smoke/build.zig: a project that depends on this package",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -56,7 +66,14 @@ pub fn build(b: *std.Build) void {
     const consumer_step = b.step("test-consumer", "Build and run a project that depends on this package");
     consumer_step.dependOn(&consumer.step);
 
-    const audit = b.step("audit", "Run all tests in Debug and ReleaseSafe, and check the freestanding and consumer builds");
+    const tool = module(b, "tools/audit.zig", b.graph.host, .Debug, null);
+    const auditor = b.addExecutable(.{ .name = "audit", .root_module = tool });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "audit tool", .root_module = tool })).step);
+    const boundaries_step = b.step("audit-boundaries", "Check that the required files are there, and no private ones");
+    boundaries_step.dependOn(&addAuditor(b, auditor, "boundaries").step);
+    const map_step = b.step("audit-map", "Print the modules, build steps and entrypoints");
+
+    const audit = b.step("audit", "Run all tests in Debug and ReleaseSafe, and check the boundaries and the freestanding and consumer builds");
     for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe }) |mode| {
         if (mode == optimize) {
             audit.dependOn(test_step);
@@ -68,6 +85,24 @@ pub fn build(b: *std.Build) void {
     audit.dependOn(native_step);
     audit.dependOn(wasm_step);
     audit.dependOn(consumer_step);
+    audit.dependOn(boundaries_step);
+
+    // Last, so that it knows of every step.
+    const map = addAuditor(b, auditor, "map");
+    map.addArg(b.fmt("{d}", .{ENTRYPOINTS.len}));
+    map.addArgs(&ENTRYPOINTS);
+    for (b.top_level_steps.values()) |step| map.addArg(b.fmt("{s}: {s}", .{ step.step.name, step.description }));
+    map_step.dependOn(&map.step);
+}
+
+/// Runs `tools/audit.zig` on this directory.
+fn addAuditor(b: *std.Build, auditor: *std.Build.Step.Compile, command: []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(auditor);
+    run.addArg(command);
+    run.setCwd(b.path("."));
+    // It reads files that the cache does not know of.
+    run.has_side_effects = true;
+    return run;
 }
 
 /// Adds every test suite to `test_step`, and the one that drives the real

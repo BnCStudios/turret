@@ -9,6 +9,7 @@ pub const bytecode = @import("bytecode.zig");
 pub const value = @import("value.zig");
 pub const compiler = @import("compiler.zig");
 pub const vm = @import("vm.zig");
+pub const invariants = @import("invariants.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const blobs = @import("blobs.zig");
 pub const registry = @import("registry.zig");
