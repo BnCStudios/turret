@@ -2,9 +2,10 @@
 //! `Registry.init(.{ .git = Git })`.
 //!
 //! A tool is a public function whose first parameter is `*Call`, and it returns
-//! `T`, `!T` or `Outcome(T)`. Everything else in the struct is ignored. The
-//! signature, the decoder and the encoder come from its type, so they cannot
-//! disagree with the code.
+//! `T`, `!T` or `Outcome(T)`. The struct must also declare `pub const docs`,
+//! with one line of text for each tool, as in `.{ .log = "List commits" }`.
+//! Everything else in it is ignored. The signature, the decoder and the encoder
+//! come from the type of the tool, so they cannot disagree with the code.
 //!
 //! Supported types: `bool`, integers, floats, exhaustive enums, `[]const u8` as
 //! text, const slices, optionals, structs, `SecretHandle`, `Data` for any value,

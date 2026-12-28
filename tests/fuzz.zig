@@ -1120,6 +1120,8 @@ test "a chaotic host" {
             const expected = try step(a, &calm);
             const got = try step(a, &shaken);
             try testing.expectEqualStrings(expected.text, got.text);
+            // The text ends at the first secret, so it does not show everything.
+            try testing.expectEqualDeep(expected.args, got.args);
             try testing.expectEqual(calm.gas, shaken.gas);
             const args = expected.args orelse {
                 finished += 1;

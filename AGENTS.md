@@ -16,11 +16,14 @@ Needs Zig 0.17.1. There are no dependencies to install.
 | `zig build` | Build `zig-out/bin/turret` |
 | `zig fmt --check build.zig build.zig.zon src examples tests tools` | Check the formatting |
 | `zig build test -j2 --summary all` | All tests in Debug |
-| `zig build audit -j2 --summary all` | The full gate: all tests in Debug and ReleaseSafe, and every check |
+| `zig build audit -j2 --summary all` | All tests in Debug and ReleaseSafe, and every check except the formatting |
 | `zig build audit-map` | Modules, build steps and entrypoints |
 | `zig build audit-boundaries` | Required files are there, private ones are not |
 | `zig build check-guards` | `src/guards/` uses no I/O, clock or allocator |
 | `zig build bench` | The measurements in the README |
+
+The full CI gate needs both `zig fmt --check build.zig build.zig.zon src examples tests tools` and
+`zig build audit -j2 --summary all`. The audit does not check the formatting.
 
 ## Where to look
 
