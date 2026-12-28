@@ -124,6 +124,12 @@ fn addLeakControl(b: *std.Build, target: std.Build.ResolvedTarget, step: *std.Bu
         .{ "process.zig", "process.zig:6: `process.getBaseAddress` " ++ unlisted },
         .{ "clock.zig", "clock.zig:7: `Io.Threaded` " ++ unlisted },
         .{ "alias.zig", "alias.zig:4: `std` must be followed by a name from the list" },
+        .{ "address.zig", "address.zig:7: `mem.bytesToValue` " ++ unlisted },
+        .{ "allocation.zig", "allocation.zig:5: `mem.join` " ++ unlisted },
+        .{ "stderr.zig", "stderr.zig:6: `testing.expectEqual` may only be used in a `test` block" },
+        .{ "anytype.zig", "anytype.zig:3: `anytype` is not allowed here" },
+        .{ "generic.zig", "generic.zig:3: `type` is not allowed here" },
+        .{ "volatile.zig", "volatile.zig:3: `volatile` is not allowed here" },
     };
     for (cases) |case| {
         const name, const refusal = case;

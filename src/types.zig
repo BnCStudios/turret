@@ -2,6 +2,7 @@
 //! a host value against them.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Data = @import("data.zig").Data;
 const Closest = @import("diagnostic.zig").Closest;
 const Writer = std.Io.Writer;
@@ -193,6 +194,33 @@ fn unknownField(fields: []const Type.Field, name: []const u8, trail: *const Trai
     for (fields, 0..) |field, i| try problem.print("{s}`{s}`", .{ if (i == 0) "" else ", ", field.name });
 }
 
+/// Returns `data`, which has passed `check`, with every number in the form that
+/// `t` declares: `.int` for an `int` and `.float` for a `float`. What `t`
+/// declares as `any` stays as it is.
+pub fn normalize(t: Type, arena: Allocator, data: Data) error{OutOfMemory}!Data {
+    switch (t) {
+        .int => return if (data == .float) .{ .int = wholeNumber(data.float).? } else data,
+        .float => return if (data == .int) .{ .float = @floatFromInt(data.int) } else data,
+        .optional => |child| return if (data == .null) data else normalize(child.*, arena, data),
+        .list => |child| {
+            const out = try arena.alloc(Data, data.list.len);
+            for (out, data.list) |*to, item| to.* = try normalize(child.*, arena, item);
+            return .{ .list = out };
+        },
+        .record => |fields| {
+            const out = try arena.alloc(Data.Field, data.record.len);
+            for (out, data.record) |*to, given| {
+                const field = for (fields) |field| {
+                    if (std.mem.eql(u8, field.name, given.name)) break field;
+                } else unreachable;
+                to.* = .{ .name = field.name, .value = try normalize(field.type, arena, given.value) };
+            }
+            return .{ .record = out };
+        },
+        .any, .null, .bool, .string, .secret, .choice => return data,
+    }
+}
+
 /// Length of the part of a script-controlled text to repeat in a message.
 pub fn clip(text: []const u8) usize {
     if (text.len <= 80) return text.len;
@@ -244,4 +272,34 @@ test check {
         if (case[1].len == 0) try result else try std.testing.expectError(error.TypeMismatch, result);
         try std.testing.expectEqualStrings(case[1], out.written());
     }
+}
+
+test normalize {
+    const int: Type = .{ .int = .{} };
+    const point: Type = .{ .record = &.{ .{ .name = "x", .type = int }, .{ .name = "y", .type = .float } } };
+    const t: Type = .{ .record = &.{
+        .{ .name = "n", .type = .{ .optional = &int } },
+        .{ .name = "points", .type = .{ .list = &point } },
+        .{ .name = "extra", .type = .any },
+    } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const given: Data = .{ .record = &.{
+        .{ .name = "n", .value = .{ .float = -0x1p63 } },
+        .{ .name = "points", .value = .{ .list = &.{.{ .record = &.{ .{ .name = "y", .value = .{ .int = 2 } }, .{ .name = "x", .value = .{ .float = 500.0 } } } }} } },
+        .{ .name = "extra", .value = .{ .float = 1.0 } },
+    } };
+    var out: Writer.Allocating = .init(a);
+    try check(t, given, "args", &out.writer);
+    try std.testing.expectEqualDeep(Data{ .record = &.{
+        .{ .name = "n", .value = .{ .int = std.math.minInt(i64) } },
+        .{ .name = "points", .value = .{ .list = &.{.{ .record = &.{ .{ .name = "y", .value = .{ .float = 2.0 } }, .{ .name = "x", .value = .{ .int = 500 } } } }} } },
+        .{ .name = "extra", .value = .{ .float = 1.0 } },
+    } }, try normalize(t, a, given));
+
+    // Null stays null, and a missing field stays missing.
+    const sparse: Data = .{ .record = &.{.{ .name = "n", .value = .null }} };
+    try std.testing.expectEqualDeep(sparse, try normalize(t, a, sparse));
 }

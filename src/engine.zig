@@ -75,7 +75,12 @@ pub const Guard = struct {
     pub const Attempt = struct {
         /// The full name, such as `git.log`.
         tool: []const u8,
-        /// The record from the script. Its types are right, but a field that
+        /// The record that the tool will get. Each value has the form that the
+        /// signature declares: an `int` is always `.int`, also if the script
+        /// wrote `500.0`, and a `float` is always `.float`. An `any` keeps the
+        /// form that the script gave it.
+        ///
+        /// An optional field is `.null` if the script passed null. A field that
         /// the script left out is missing, also if the tool has a default for
         /// it. Secrets are handles.
         args: Data,
@@ -97,7 +102,8 @@ pub const Engine = struct {
     /// Keeps the binary results of tools, for `Call.attach`.
     blobs: ?*Blobs = null,
     /// Asked in order before each tool call. The first denial wins, and then
-    /// neither the tool nor a later guard runs.
+    /// neither the tool nor a later guard runs. The guards before it have run,
+    /// so put those that count or charge last.
     guards: []const Guard = &.{},
     /// No script gets more than this, whatever it asks for.
     max_limits: Limits = .{ .gas = 100_000_000, .memory = 16 << 20 },
@@ -317,9 +323,11 @@ pub const Session = struct {
                 return .{ .failed = .{ .code = "TypeError", .message = problem.written() } };
             },
         };
-        if (try e.denial(arena, .{ .tool = signature.name, .args = call.args })) |failure| return .{ .failed = failure };
+        // The guards must see what the tool will see.
+        const args = try types.normalize(.{ .record = signature.params }, arena, call.args);
+        if (try e.denial(arena, .{ .tool = signature.name, .args = args })) |failure| return .{ .failed = failure };
         var context: registry_module.Call = .{ .arena = arena, .secrets = e.secrets, .host = e.context, .blobs = e.blobs };
-        return e.registry.invoke(call.capability, &context, call.args);
+        return e.registry.invoke(call.capability, &context, args);
     }
 
     fn @"suspend"(s: *Session, arena: Allocator, capability: u32, key: []const u8) error{OutOfMemory}!Report.Outcome {
@@ -612,6 +620,43 @@ test "a guard allows or denies a call before the tool runs" {
     gate.asked = 0;
     try f.expectPart("let n = \"1\"\ntools.hit({ n })", "TypeError");
     try testing.expectEqual(0, gate.asked);
+}
+
+test "a guard gets every argument in its declared form" {
+    const Tools = struct {
+        pub const docs = .{ .take = "Take numbers" };
+        pub fn take(_: *registry_module.Call, args: struct { n: ?i64 = null, list: []const i64 = &.{}, ratio: f64 = 0, extra: Data = .null }) ?i64 {
+            return args.n;
+        }
+    };
+    const Recorder = struct {
+        fn check(context: *anyopaque, _: Allocator, attempt: Guard.Attempt) anyerror!Guard.Verdict {
+            const seen: *Writer.Allocating = @ptrCast(@alignCast(context));
+            for (attempt.args.record) |field| {
+                const value = if (field.value == .list) field.value.list[0] else field.value;
+                try seen.writer.print("{s}:{t} ", .{ field.name, value });
+            }
+            return .allow;
+        }
+    };
+    var f: Fixture = .{ .engine = .{ .gpa = testing.allocator, .registry = .init(.{ .tools = Tools }) } };
+    defer f.arena.deinit();
+    var seen: Writer.Allocating = .init(f.arena.allocator());
+    f.engine.guards = &.{.{ .context = &seen, .check = Recorder.check }};
+    const cases = .{
+        .{ "tools.take({ n: 500 })", "500", "n:int " },
+        .{ "tools.take({ n: 500.0 })", "500", "n:int " },
+        .{ "tools.take({ n: 2.5 * 200 })", "500", "n:int " },
+        .{ "tools.take({ n: null })", "null", "n:null " },
+        .{ "tools.take({})", "null", "" },
+        .{ "tools.take({ list: [2.5 * 2], ratio: 3 })", "null", "list:int ratio:float " },
+        .{ "tools.take({ extra: 2.5 * 200 })", "null", "extra:float " },
+    };
+    inline for (cases) |case| {
+        seen.clearRetainingCapacity();
+        try f.expect(case[0], case[1]);
+        try testing.expectEqualStrings(case[2], seen.written());
+    }
 }
 
 test "a guard that fails denies the call" {

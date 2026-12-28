@@ -11,12 +11,25 @@ const testing = std.testing;
 const Tokenizer = std.zig.Tokenizer;
 const Tag = std.zig.Token.Tag;
 
-/// Namespaces of `std` whose members are pure, except for the names in
-/// `FORBIDDEN`.
-const NAMESPACES = [_][]const u8{ "math", "mem", "ascii" };
+/// What may be used from each namespace of `std`. Whole namespaces are not
+/// pure: `std.mem.join` allocates, and `std.mem.bytesToValue` makes a pointer
+/// from an address. So before a name is added here, its source must show that
+/// it only calculates from its arguments.
+const NAMESPACES = [_]struct { name: []const u8, members: []const []const u8 }{
+    .{ .name = "ascii", .members = &.{
+        "eqlIgnoreCase", "isAlphabetic", "isAlphanumeric", "isDigit", "isGraphical", "isHex", "isPrint", "startsWithIgnoreCase",
+    } },
+    .{ .name = "debug", .members = &.{"assert"} },
+    .{ .name = "math", .members = &.{"maxInt"} },
+    .{ .name = "mem", .members = &.{
+        "cutPrefix",  "cutSuffix",      "eql",         "findAny",    "findAnyPos", "findNone",
+        "findScalar", "findScalarLast", "splitScalar", "startsWith", "trim",       "trimEnd",
+    } },
+};
 
-/// Functions of `std.testing` that only compare, besides `expect...`.
-const TESTING = [_][]const u8{"refAllDecls"};
+/// What may be used from `std.testing`, and only in a `test` block, since a
+/// failed expectation prints to stderr.
+const TESTING = [_][]const u8{ "expect", "expectEqual", "refAllDecls" };
 
 /// Builtins that calculate, convert or name a type. The others reach memory
 /// by address, other files, symbols, the panic handler, or declarations by a
@@ -31,11 +44,15 @@ const BUILTINS = [_][]const u8{
     "@subWithOverflow",    "@tagName",         "@This",            "@truncate",        "@TypeOf",       "@typeName",
 };
 
-/// Names that are forbidden wherever they stand, since they can be reached
-/// through an allowed namespace or through a type.
-const FORBIDDEN = [_][]const u8{ "Allocator", "allocator", "usingnamespace" };
+/// Names that are forbidden wherever they stand. A parameter of a type that
+/// the caller chooses could be an allocator or an `Io` under any name, so there
+/// is no `type`, and no `anytype` among the keywords.
+const FORBIDDEN = [_][]const u8{ "Allocator", "allocator", "type", "usingnamespace" };
 
-const KEYWORDS = [_]Tag{ .keyword_asm, .keyword_callconv, .keyword_export, .keyword_extern, .keyword_linksection, .keyword_threadlocal };
+const KEYWORDS = [_]Tag{
+    .keyword_anytype, .keyword_asm,         .keyword_callconv,    .keyword_export,
+    .keyword_extern,  .keyword_linksection, .keyword_threadlocal, .keyword_volatile,
+};
 
 /// Containers nested deeper than this are refused.
 const MAX_BRACES = 64;
@@ -65,6 +82,9 @@ const Gate = struct {
     files: []const []const u8,
     tokens: Tokenizer,
     has_std: bool = false,
+    /// How many braces were open before the one of the `test` block that the
+    /// tokens are in.
+    test_depth: ?usize = null,
 
     const Token = std.zig.Token;
 
@@ -98,11 +118,15 @@ const Gate = struct {
                 .l_brace => {
                     if (depth == MAX_BRACES) return g.problem(token, "is nested too deeply");
                     braces[depth] = isContainer(before[3].tag) or (before[3].tag == .r_paren and after_backing);
+                    // The keyword, and a name unless there is none.
+                    const is_test = before[3].tag == .keyword_test or before[2].tag == .keyword_test;
+                    if (is_test and g.test_depth == null) g.test_depth = depth;
                     depth += 1;
                 },
                 .r_brace => {
                     if (depth == 0) return g.problem(token, "closes nothing");
                     depth -= 1;
+                    if (g.test_depth == depth) g.test_depth = null;
                 },
                 .keyword_var => if (depth == 0 or braces[depth - 1]) return g.problem(token, "declares global state"),
                 .builtin => if (g.builtin(token, &before)) |p| return p,
@@ -169,16 +193,14 @@ const Gate = struct {
         const second = g.text(member);
         const path: Token = .{ .tag = .identifier, .loc = .{ .start = namespace.loc.start, .end = member.loc.end } };
         if (member.tag != .identifier or second[0] == '@') return g.problem(path, only);
-        if (contains(&NAMESPACES, first)) {
-            return if (contains(&FORBIDDEN, second)) g.problem(path, only) else null;
+        if (std.mem.eql(u8, first, "testing")) {
+            if (!contains(&TESTING, second)) return g.problem(path, only);
+            return if (g.test_depth == null) g.problem(path, "may only be used in a `test` block") else null;
         }
-        const allowed = if (std.mem.eql(u8, first, "debug"))
-            std.mem.eql(u8, second, "assert")
-        else if (std.mem.eql(u8, first, "testing"))
-            std.mem.startsWith(u8, second, "expect") or contains(&TESTING, second)
-        else
-            false;
-        return if (allowed) null else g.problem(path, only);
+        for (NAMESPACES) |allowed| {
+            if (std.mem.eql(u8, allowed.name, first) and contains(allowed.members, second)) return null;
+        }
+        return g.problem(path, only);
     }
 
     /// The next token that is not a doc comment.
@@ -228,6 +250,7 @@ test "what a guard may use" {
         STD ++ "fn f(x: u64) u64 {\n    var y = std.math.maxInt(u64);\n    y -= @min(x, y);\n    std.debug.assert(y > 0);\n    return y;\n}",
         STD ++ "fn f(s: []const u8) bool {\r\n    return std.mem.eql(u8, s, \"std.fs\") or std.ascii.isDigit(s[0]);\r\n}\r\n",
         STD ++ "test {\n    std.testing.refAllDecls(@This());\n    try std.testing.expectEqual(1, 1);\n    try std.testing.expect(true);\n}",
+        STD ++ "test f {\n    const S = struct {\n        fn g() !void {\n            try std.testing.expect(true);\n        }\n    };\n    try S.g();\n    try std.testing.expect(true);\n}\nfn f() void {}",
         "// std.fs, @cImport and Allocator in a comment\n/// std.net in another\nconst x = 1;",
         "const E = enum(u8) { a };\nfn f(e: E) u8 {\n    switch (e) {\n        .a => {\n            var n: u8 = 1;\n            n += 1;\n            return n;\n        },\n    }\n}",
         "const S = struct {\n    fn f() enum { a } {\n        var x: u8 = 0;\n        x += 1;\n        return .a;\n    }\n};",
@@ -248,10 +271,31 @@ test "what a guard may not use" {
     try expectRefused(STD ++ "const x = std.heap.page_allocator;", "heap.page_allocator");
     try expectRefused(STD ++ "const x = std.debug.print;", "debug.print");
     try expectRefused(STD ++ "const x = std.debug;", "debug");
-    try expectRefused(STD ++ "const x = std.testing.io;", "testing.io");
-    try expectRefused(STD ++ "const x = std.testing.tmpDir(.{});", "testing.tmpDir");
-    try expectRefused(STD ++ "const x = std.testing.allocator;", "testing.allocator");
+    try expectRefused(STD ++ "test {\n    _ = std.testing.io;\n}", "testing.io");
+    try expectRefused(STD ++ "test {\n    _ = std.testing.tmpDir(.{});\n}", "testing.tmpDir");
+    try expectRefused(STD ++ "test {\n    _ = std.testing.allocator;\n}", "testing.allocator");
     try expectRefused(STD ++ "const x = std.mem.Allocator;", "mem.Allocator");
+
+    // Impure members of namespaces that have pure ones.
+    try expectRefused(STD ++ "const x = std.mem.join;", "mem.join");
+    try expectRefused(STD ++ "const x = std.mem.concat;", "mem.concat");
+    try expectRefused(STD ++ "const x = std.mem.bytesToValue(*const u32, &bytes);", "mem.bytesToValue");
+    try expectRefused(STD ++ "const x = std.mem.bytesAsValue(*const u32, &bytes);", "mem.bytesAsValue");
+    try expectRefused(STD ++ "const x = std.mem.eqlx;", "mem.eqlx");
+    try expectRefused(STD ++ "const x = std.mem.maxInt;", "mem.maxInt");
+    try expectRefused(STD ++ "const x = std.math.big.int.Managed;", "math.big");
+    try expectRefused(STD ++ "const x = std.ascii.allocLowerString;", "ascii.allocLowerString");
+
+    // Expectations print, so they stay in tests.
+    try expectRefused(STD ++ "fn f(a: u8) void {\n    std.testing.expectEqual(1, a) catch {};\n}", "testing.expectEqual");
+    try expectRefused(STD ++ "test {}\nfn f() void {\n    std.testing.expect(false) catch {};\n}", "testing.expect");
+    try expectRefused(STD ++ "test \"a\" {\n    if (true) {}\n}\nconst x = std.testing.refAllDecls;", "testing.refAllDecls");
+    try expectRefused(STD ++ "test a {\n    const S = struct {\n        fn g() void {}\n    };\n}\nconst x = std.testing.expect;", "testing.expect");
+
+    // Capabilities that a caller hands in, and memory that is a device.
+    try expectRefused("fn f(io: anytype) void {}", "anytype");
+    try expectRefused("fn f(comptime T: type, gpa: T) void {}", "type");
+    try expectRefused("fn f(clock: *const volatile u32) u32 {\n    return clock.*;\n}", "volatile");
 
     // Other names for the same.
     try expectRefused(STD ++ "const s = std;", "std");

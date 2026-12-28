@@ -137,91 +137,95 @@ fn waitUntil(ready: u128, now_ms: u64) ?u64 {
 
 const max = std.math.maxInt(u64);
 
-fn expectDecision(verdict: Verdict, remaining: u64, retry_after_ms: ?u64, actual: Decision) !void {
-    const expected: Decision = .{ .verdict = verdict, .remaining = remaining, .retry_after_ms = retry_after_ms };
-    try std.testing.expectEqual(expected, actual);
+fn decided(verdict: Verdict, remaining: u64, retry_after_ms: ?u64) Decision {
+    return .{ .verdict = verdict, .remaining = remaining, .retry_after_ms = retry_after_ms };
 }
 
+const Limiter = union(enum) { window: FixedWindow, bucket: TokenBucket };
+
 /// A denied call must stay denied until one ms before the promised time.
-fn expectExactRetry(limiter: anytype, now_ms: u64, cost: u64) !void {
-    const wait = limiter.check(now_ms, cost).retry_after_ms.?;
-    try std.testing.expect(!limiter.check(now_ms + wait - 1, cost).allowed());
-    try std.testing.expect(limiter.check(now_ms + wait, cost).allowed());
+fn retryIsExact(limiter: Limiter, now_ms: u64, cost: u64) bool {
+    switch (limiter) {
+        inline else => |l| {
+            const ready = now_ms + l.check(now_ms, cost).retry_after_ms.?;
+            return !l.check(ready - 1, cost).allowed() and l.check(ready, cost).allowed();
+        },
+    }
 }
 
 test "fixed window: limits, borders and rewinds" {
     var window: FixedWindow = .{ .limit = 3, .window_ms = 100 };
-    try expectDecision(.allow, 1, null, window.take(1050, 2));
-    try expectDecision(.limited, 1, 40, window.take(1060, 2));
-    try expectDecision(.allow, 0, null, window.take(1099, 1));
-    try expectDecision(.limited, 0, 1, window.take(1099, 1));
-    try expectExactRetry(window, 1099, 3);
-    try expectDecision(.zero_cost, 0, null, window.take(1099, 0));
-    try expectDecision(.over_capacity, 0, null, window.take(1099, 4));
+    try std.testing.expectEqual(decided(.allow, 1, null), window.take(1050, 2));
+    try std.testing.expectEqual(decided(.limited, 1, 40), window.take(1060, 2));
+    try std.testing.expectEqual(decided(.allow, 0, null), window.take(1099, 1));
+    try std.testing.expectEqual(decided(.limited, 0, 1), window.take(1099, 1));
+    try std.testing.expect(retryIsExact(.{ .window = window }, 1099, 3));
+    try std.testing.expectEqual(decided(.zero_cost, 0, null), window.take(1099, 0));
+    try std.testing.expectEqual(decided(.over_capacity, 0, null), window.take(1099, 4));
     // Waiting out a rewind also has to wait for the next window.
-    try expectDecision(.clock_rewind, 0, 50, window.take(1050, 1));
-    try expectDecision(.clock_rewind, 0, 1100, window.take(0, 1));
-    try expectExactRetry(window, 0, 1);
+    try std.testing.expectEqual(decided(.clock_rewind, 0, 50), window.take(1050, 1));
+    try std.testing.expectEqual(decided(.clock_rewind, 0, 1100), window.take(0, 1));
+    try std.testing.expect(retryIsExact(.{ .window = window }, 0, 1));
     // `check` and denied calls left the state alone.
     const before = window;
-    try expectDecision(.allow, 2, null, window.check(1100, 1));
+    try std.testing.expectEqual(decided(.allow, 2, null), window.check(1100, 1));
     try std.testing.expectEqual(before, window);
-    try expectDecision(.allow, 0, null, window.take(1100, 3));
-    try expectDecision(.clock_rewind, 0, 101, window.take(1099, 3));
+    try std.testing.expectEqual(decided(.allow, 0, null), window.take(1100, 3));
+    try std.testing.expectEqual(decided(.clock_rewind, 0, 101), window.take(1099, 3));
 }
 
 test "fixed window: extreme values" {
-    try expectDecision(.bad_config, 0, null, (FixedWindow{ .limit = 0, .window_ms = 1 }).check(5, 1));
-    try expectDecision(.bad_config, 0, null, (FixedWindow{ .limit = 1, .window_ms = 0 }).check(5, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (FixedWindow{ .limit = 0, .window_ms = 1 }).check(5, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (FixedWindow{ .limit = 1, .window_ms = 0 }).check(5, 1));
     var window: FixedWindow = .{ .limit = max, .window_ms = max - 1 };
-    try expectDecision(.allow, 0, null, window.take(max, max));
+    try std.testing.expectEqual(decided(.allow, 0, null), window.take(max, max));
     // The next window starts after the last time there is.
-    try expectDecision(.limited, 0, null, window.take(max, 1));
+    try std.testing.expectEqual(decided(.limited, 0, null), window.take(max, 1));
     // A limit that was lowered below what is used.
     const lowered: FixedWindow = .{ .limit = 2, .window_ms = 10, .used = 9 };
-    try expectDecision(.limited, 0, 10, lowered.check(0, 1));
+    try std.testing.expectEqual(decided(.limited, 0, 10), lowered.check(0, 1));
 }
 
 test "token bucket: verdicts" {
     // One token every 2.5 ms.
     var bucket: TokenBucket = .{ .capacity = 5, .refill_tokens = 2, .refill_ms = 5, .tokens = 5, .last_refill_ms = 100 };
-    try expectDecision(.allow, 1, null, bucket.take(100, 4));
-    try expectDecision(.limited, 1, 3, bucket.take(100, 2));
-    try expectExactRetry(bucket, 100, 2);
-    try expectExactRetry(bucket, 101, 5);
-    try expectDecision(.zero_cost, 1, null, bucket.take(100, 0));
-    try expectDecision(.over_capacity, 1, null, bucket.take(100, 6));
-    try expectDecision(.clock_rewind, 0, 1, bucket.take(99, 1));
-    try expectDecision(.clock_rewind, 0, 103, bucket.take(0, 2));
-    try expectExactRetry(bucket, 0, 2);
+    try std.testing.expectEqual(decided(.allow, 1, null), bucket.take(100, 4));
+    try std.testing.expectEqual(decided(.limited, 1, 3), bucket.take(100, 2));
+    try std.testing.expect(retryIsExact(.{ .bucket = bucket }, 100, 2));
+    try std.testing.expect(retryIsExact(.{ .bucket = bucket }, 101, 5));
+    try std.testing.expectEqual(decided(.zero_cost, 1, null), bucket.take(100, 0));
+    try std.testing.expectEqual(decided(.over_capacity, 1, null), bucket.take(100, 6));
+    try std.testing.expectEqual(decided(.clock_rewind, 0, 1), bucket.take(99, 1));
+    try std.testing.expectEqual(decided(.clock_rewind, 0, 103), bucket.take(0, 2));
+    try std.testing.expect(retryIsExact(.{ .bucket = bucket }, 0, 2));
     const before = bucket;
-    try expectDecision(.allow, 4, null, bucket.check(max, 1));
+    try std.testing.expectEqual(decided(.allow, 4, null), bucket.check(max, 1));
     try std.testing.expectEqual(before, bucket);
 
-    try expectDecision(.bad_config, 0, null, (TokenBucket{ .capacity = 0, .refill_tokens = 1, .refill_ms = 1 }).check(9, 1));
-    try expectDecision(.bad_config, 0, null, (TokenBucket{ .capacity = 1, .refill_tokens = 0, .refill_ms = 1 }).check(9, 1));
-    try expectDecision(.bad_config, 0, null, (TokenBucket{ .capacity = 1, .refill_tokens = 1, .refill_ms = 0 }).check(9, 1));
-    try expectDecision(.bad_config, 0, null, (TokenBucket{ .capacity = 1, .refill_tokens = 1, .refill_ms = 2, .fraction = 2 }).check(9, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (TokenBucket{ .capacity = 0, .refill_tokens = 1, .refill_ms = 1 }).check(9, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (TokenBucket{ .capacity = 1, .refill_tokens = 0, .refill_ms = 1 }).check(9, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (TokenBucket{ .capacity = 1, .refill_tokens = 1, .refill_ms = 0 }).check(9, 1));
+    try std.testing.expectEqual(decided(.bad_config, 0, null), (TokenBucket{ .capacity = 1, .refill_tokens = 1, .refill_ms = 2, .fraction = 2 }).check(9, 1));
 }
 
 test "token bucket: extreme values" {
     var fast: TokenBucket = .{ .capacity = max, .refill_tokens = max, .refill_ms = 1, .tokens = max };
-    try expectDecision(.allow, 0, null, fast.take(max, max));
-    try expectDecision(.limited, 0, null, fast.take(max, 1));
+    try std.testing.expectEqual(decided(.allow, 0, null), fast.take(max, max));
+    try std.testing.expectEqual(decided(.limited, 0, null), fast.take(max, 1));
     const slow: TokenBucket = .{ .capacity = max, .refill_tokens = 1, .refill_ms = max };
-    try expectDecision(.limited, 0, max, slow.check(0, 1));
-    try expectDecision(.limited, 0, null, slow.check(0, 2));
-    try expectDecision(.limited, 0, null, slow.check(1, max));
-    try expectDecision(.allow, 0, null, slow.check(max, 1));
+    try std.testing.expectEqual(decided(.limited, 0, max), slow.check(0, 1));
+    try std.testing.expectEqual(decided(.limited, 0, null), slow.check(0, 2));
+    try std.testing.expectEqual(decided(.limited, 0, null), slow.check(1, max));
+    try std.testing.expectEqual(decided(.allow, 0, null), slow.check(max, 1));
     // More tokens than a lowered capacity.
     const lowered: TokenBucket = .{ .capacity = 2, .refill_tokens = 1, .refill_ms = 1, .tokens = 9 };
-    try expectDecision(.over_capacity, 2, null, lowered.check(0, 3));
+    try std.testing.expectEqual(decided(.over_capacity, 2, null), lowered.check(0, 3));
 }
 
 test "token bucket: many small steps refill as much as one large step" {
     // Every other token is taken with a third of the next one in the bucket.
     const start: TokenBucket = .{ .capacity = 2000, .refill_tokens = 2, .refill_ms = 3 };
-    try expectDecision(.allow, 0, null, start.check(3000, 2000));
+    try std.testing.expectEqual(decided(.allow, 0, null), start.check(3000, 2000));
     var bucket = start;
     var taken: u64 = 0;
     for (0..3001) |now| taken += @intFromBool(bucket.take(now, 1).allowed());
@@ -240,11 +244,11 @@ test "token bucket: agrees with a model that moves one ms at a time" {
             if (level < cost * refill_ms) {
                 var wait: u64 = 0;
                 while (level + wait * refill_tokens < cost * refill_ms) wait += 1;
-                try expectDecision(.limited, level / refill_ms, wait, decision);
+                try std.testing.expectEqual(decided(.limited, level / refill_ms, wait), decision);
                 continue;
             }
             const after = level - cost * refill_ms;
-            try expectDecision(.allow, after / refill_ms, null, decision);
+            try std.testing.expectEqual(decided(.allow, after / refill_ms, null), decision);
             if (calls >> @intCast(now) & 1 == 1) level = after;
         }
     };
