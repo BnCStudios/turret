@@ -883,12 +883,14 @@ test "a full store drops the oldest" {
         defer arena.deinit();
         var store: Store = .{ .gpa = testing.allocator, .directory = directory, .max_snapshots = 5 };
         defer store.deinit();
+        // The year 2001, because FAT and exFAT have no times before 1980.
+        const start = 1_000_000_000;
         const first = (try store.put("first")).?;
-        if (directory) |d| try setTime(d, first, 1);
+        if (directory) |d| try setTime(d, first, start);
         for (0..5) |i| {
             var buffer: [16]u8 = undefined;
             const id = (try store.put(try std.fmt.bufPrint(&buffer, "{d}", .{i}))).?;
-            if (directory) |d| try setTime(d, id, @intCast(i + 2));
+            if (directory) |d| try setTime(d, id, @intCast(start + 1 + i));
         }
         try testing.expectEqual(null, try store.load(arena.allocator(), first));
         try testing.expectEqualStrings("4", (try store.load(arena.allocator(), Store.idOf("4"))).?);
