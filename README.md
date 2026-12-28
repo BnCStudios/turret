@@ -110,8 +110,9 @@ const answer = try server.handle(arena, body);
 ## Guards
 
 `Engine.guards` are asked in order before each tool call. The first denial wins: the tool does not run, and the script
-gets an error that it can catch. A guard that fails with an error denies the call too, with the code `GuardFailed`.
-Without guards, every registered tool may be called.
+gets an error that it can catch. A guard that fails with an error denies the call too, with the code `GuardFailed`. The
+one exception is `OutOfMemory`: it ends the run and is returned to the host, and the tool does not run either. Without
+guards, every registered tool may be called.
 
 ```zig
 const Guard = turret.engine.Guard;
@@ -131,8 +132,11 @@ fn check(_: *anyopaque, _: std.mem.Allocator, attempt: Guard.Attempt) anyerror!G
 
 - The checks read text. They do not resolve host names, follow redirects or symbolic links, or open anything, so a tool
   still has to do that safely.
-- A guard is host code. It sees all arguments, with secrets as handles. A field that the script left out is missing,
-  even if the tool has a default for it.
+- A guard is host code. It sees all arguments as the tool will get them, with secrets as handles. For an `int`, that is
+  always `.int`, even if the script wrote `500.0` or `2.5 * 200`. An optional field is `.null` if the script passed
+  null. A field that the script left out is missing, even if the tool has a default for it.
+- Put guards that keep state, such as a rate limit or a budget, last. Those before a denial have already run, so a quota
+  that they took is spent on a call that never happened. The same holds for the checks inside one guard.
 - A script can catch a denial and try something else. To limit how often, count in the guard.
 - A tool that a suspended script waits for has run already, so resuming does not ask the guards about it again.
 

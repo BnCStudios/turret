@@ -27,8 +27,11 @@ const Files = struct {
     }
 };
 const Shop = struct {
-    pub const docs = .{ .buy = "Spend money", .price = "Look up a price" };
+    pub const docs = .{ .buy = "Spend money", .donate = "Give money, by default what is left over", .price = "Look up a price" };
     pub fn buy(call: *Call, _: struct { cents: i64 = 500 }) i64 {
+        return count(call);
+    }
+    pub fn donate(call: *Call, _: struct { cents: ?i64 = null }) i64 {
         return count(call);
     }
     pub fn price(call: *Call) i64 {
@@ -78,9 +81,11 @@ const Policy = struct {
             if (!verdict.allowed()) return deny("JsonDenied", @tagName(verdict));
         }
         var spent = p.spent;
-        if (std.mem.eql(u8, attempt.tool, "shop.buy")) {
-            // The default of the tool is not in the record.
-            const cents = attempt.args.get("cents") orelse return deny("SpendDenied", "say how much");
+        if (std.mem.eql(u8, attempt.tool, "shop.buy") or std.mem.eql(u8, attempt.tool, "shop.donate")) {
+            // The default of the tool is not in the record, and an optional
+            // field can be null.
+            const cents = attempt.args.get("cents") orelse .null;
+            if (cents == .null) return deny("SpendDenied", "say how much");
             const amount = std.math.cast(u64, cents.int) orelse return deny("SpendDenied", "negative");
             const decision = guards.spend_cap.check(amount, p.spent, 1000);
             if (!decision.allowed()) return deny("SpendDenied", @tagName(decision.verdict));
@@ -174,6 +179,23 @@ test "a spend cap over several calls" {
     try h.denies("shop.buy({ cents: -1 })", "SpendDenied negative");
     try h.denies("shop.buy()", "SpendDenied say how much");
     try h.allows("shop.buy({ cents: 400 })");
+    try testing.expectEqual(1000, h.policy.spent);
+}
+
+test "an amount in every form that a script can write" {
+    var h: Host = .{};
+    defer h.arena.deinit();
+    try h.allows("shop.buy({ cents: 500.0 })");
+    try testing.expectEqual(500, h.policy.spent);
+    try h.denies("shop.buy({ cents: 501.0 })", "SpendDenied over_cap");
+    try h.denies("shop.buy({ cents: 2.5 * 200.4 })", "SpendDenied over_cap");
+    try h.denies("shop.donate({ cents: -1.0 })", "SpendDenied negative");
+    try h.allows("shop.buy({ cents: 2.5 * 200 })");
+    try testing.expectEqual(1000, h.policy.spent);
+    try h.denies("shop.donate({ cents: 0.5 * 2 })", "SpendDenied over_cap");
+    try h.denies("shop.donate({ cents: null })", "SpendDenied say how much");
+    try h.denies("shop.donate({})", "SpendDenied say how much");
+    try h.denies("shop.donate()", "SpendDenied say how much");
     try testing.expectEqual(1000, h.policy.spent);
 }
 
