@@ -12,7 +12,7 @@ Fixes land on `main` and ship in the next release.
 ## Reporting a vulnerability
 
 Please do not open a public issue or pull request. Report it through
-[GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/turret/security/advisories/new).
+[GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/turret/security/advisories/new).
 
 Include the version or commit, the target and optimize mode, a script, snapshot or MCP message that shows the problem,
 and what you expected to happen.
