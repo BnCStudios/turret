@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.0` | Yes |
+| `0.2.x` | Yes |
 | `main` | Yes |
 
 Fixes land on `main` and ship in the next release.

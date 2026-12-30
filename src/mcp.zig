@@ -375,7 +375,7 @@ pub const Store = struct {
             s.prune(d, id);
             return id;
         }
-        if (bytes.len > MAX_MEMORY) return null;
+        if (s.max_snapshots == 0 or bytes.len > MAX_MEMORY) return null;
         // The same state again counts as new.
         _ = s.take(id);
         while (s.entries.items.len >= s.max_snapshots or s.size + bytes.len > MAX_MEMORY) s.drop(0);
