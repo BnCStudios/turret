@@ -45,7 +45,7 @@ zig build bench
 To use it in your own project, add the package:
 
 ```sh
-zig fetch --save https://github.com/BnCStudios/turret/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/BnCStudios/turret/archive/refs/tags/v0.2.0.tar.gz
 ```
 
 Then import it in `build.zig`, where `exe` is your executable:

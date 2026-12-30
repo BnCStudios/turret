@@ -1,16 +1,11 @@
 //! The instruction set, the program format, and the verifier.
 //!
 //! Every instruction is one 32-bit word, so every index into the code is an
-//! instruction boundary. `verify` proves that no jump, slot, constant or stack
-//! access of a program is out of range. The virtual machine runs only verified
-//! programs, and checks the types of values itself.
+//! instruction boundary. `verify` proves jumps, slots, constants and stack
+//! accesses stay in range; the VM runs only verified programs and checks types.
 //!
-//! A call frame is a window of the value stack. The slot below the window
-//! holds the function being run. The window starts with the parameters, then
-//! the other locals, then the operands.
-//!
-//! A variable that an inner function uses lives in a heap cell, and its slot
-//! holds a reference to the cell.
+//! A call frame is a window of the value stack: the function below the window,
+//! then parameters, locals and operands. Captured variables live in heap cells.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
